@@ -1,0 +1,426 @@
+pub use crate::process::resolve_executable;
+use crate::{
+    analysis,
+    artifacts::{Analysis, Run, SCHEMA_VERSION, Trial},
+    config::{Config, Validation},
+    evidence, probe, process,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+struct Session<'a> {
+    pub dir: PathBuf,
+    pub run: Run,
+    config: &'a Config,
+}
+fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: &str) -> Result<Session<'a>> {
+    let scenario = config.scenario(id)?;
+    let variant_config = scenario.variant(variant)?;
+    fs::create_dir_all(&config.output_dir)?;
+    let prefix = format!(
+        "{}-{id}-{variant}-{}",
+        evidence::unix_ms(),
+        std::process::id()
+    );
+    let mut dir = config.output_dir.join(&prefix);
+    for n in 0..1000 {
+        if !dir.exists() {
+            break;
+        }
+        dir = config.output_dir.join(format!("{prefix}-{n}"));
+    }
+    fs::create_dir(&dir)?;
+    let dir = fs::canonicalize(dir)?;
+    let mut env = scenario.env.clone();
+    env.extend(variant_config.env);
+    let mut builds = BTreeMap::new();
+    let mut command = if let Some(command) = variant_config.command {
+        command
+    } else if let Some(target) = &scenario.cargo {
+        vec![
+            process::build(config, target, &dir, &env)?
+                .display()
+                .to_string(),
+        ]
+    } else {
+        scenario.command.clone()
+    };
+    command.extend(variant_config.args.unwrap_or_else(|| scenario.args.clone()));
+    let executable = resolve_executable(&command[0], &config.project_root, env.get("PATH"))?;
+    builds.insert(
+        "native_executable_sha256".into(),
+        evidence::hash_file(&executable)?,
+    );
+    command[0] = executable.to_string_lossy().into();
+    if let Some(target) = &scenario.cargo {
+        builds.insert("cargo_build_settings".into(), evidence::json_hash(target)?);
+    }
+    let contract_digest = evidence::json_hash(
+        &serde_json::json!({"scenario_id":id,"sizes":scenario.sizes,"work_unit":scenario.work_unit,"work_units":scenario.work_units,"endpoint":scenario.endpoint,"cache_state":scenario.cache_state,"state_version":scenario.state_version,"validation":scenario.validation,"expected_digest":scenario.expected_digest,"objective":scenario.objective,"threshold":scenario.practical_change_percent,"load_model":scenario.load_model,"hypothesis":scenario.hypothesis,"mechanism_expectation":scenario.mechanism_expectation,"budgets":scenario.budgets,"collect_probes":scenario.collect_probes,"require_probes":scenario.require_probes,"cargo":scenario.cargo}),
+    )?;
+    let run = Run {
+        schema_version: SCHEMA_VERSION,
+        generator_version: env!("CARGO_PKG_VERSION").into(),
+        run_id: dir
+            .file_name()
+            .context("run directory")?
+            .to_string_lossy()
+            .into(),
+        created_unix_ms: evidence::unix_ms(),
+        project: config.project_name.clone(),
+        scenario_id: id.into(),
+        variant: variant.into(),
+        mode: mode.into(),
+        scenario: scenario.clone(),
+        contract_digest,
+        fixture_digest: evidence::fixtures(config, scenario)?,
+        source_before: evidence::source(config)?,
+        source_after: None,
+        environment: evidence::environment(),
+        builds,
+        raw_artifacts: BTreeMap::new(),
+        effective_env: env,
+        command,
+        trials: vec![],
+        warmups: vec![],
+        issues: vec![],
+        status: "running".into(),
+        analysis: Analysis::default(),
+    };
+    evidence::publish(&run, &dir)?;
+    Ok(Session { dir, run, config })
+}
+impl Session<'_> {
+    fn command(&self, size: u64) -> Vec<String> {
+        self.run
+            .command
+            .iter()
+            .map(|s| {
+                s.replace("{size}", &size.to_string())
+                    .replace("{variant}", &self.run.variant)
+            })
+            .collect()
+    }
+    fn environment(&self, size: u64, probes: bool) -> BTreeMap<String, String> {
+        let mut env = self.run.effective_env.clone();
+        env.insert("RPLENS_SIZE".into(), size.to_string());
+        env.insert("RPLENS_VARIANT".into(), self.run.variant.clone());
+        env.insert("RPLENS_PROBE_ENABLED".into(), u8::from(probes).to_string());
+        env
+    }
+    pub fn launch(&mut self, size: u64, launch: usize, warmup: bool) -> Result<()> {
+        let prefix = if warmup { "warmup" } else { "trial" };
+        let id = format!("{prefix}-{size}-{launch}");
+        let trial_dir = self.dir.join(&id);
+        fs::create_dir(&trial_dir)?;
+        let probes = trial_dir.join("probes");
+        fs::create_dir(&probes)?;
+        let stdout = trial_dir.join("stdout");
+        let stderr = trial_dir.join("stderr");
+        let args = self.command(size);
+        let mut env = self.environment(size, self.run.scenario.collect_probes);
+        env.insert("RPLENS_PROBE_DIR".into(), probes.to_string_lossy().into());
+        let before = evidence::controls();
+        let outcome = process::execute(
+            &args,
+            &self.config.project_root,
+            &env,
+            &stdout,
+            &stderr,
+            Duration::from_millis(self.run.scenario.timeout_ms),
+        );
+        let mut t = Trial {
+            id,
+            launch,
+            size,
+            work_units: self.run.scenario.units(size),
+            status: "failed".into(),
+            validation: "not_configured".into(),
+            stdout: stdout.to_string_lossy().into(),
+            stderr: stderr.to_string_lossy().into(),
+            controls_before: before,
+            controls_after: evidence::controls(),
+            ..Default::default()
+        };
+        match outcome {
+            Err(e) => t.issues.push(format!("{e:#}")),
+            Ok(out) => {
+                observe_trial(&mut t, out, &self.run, &probes)?;
+            }
+        }
+        if !t.issues.is_empty() && t.status == "completed" {
+            t.status = "invalid".into();
+        }
+        if warmup {
+            self.run.warmups.push(t);
+        } else {
+            self.run.trials.push(t);
+        }
+        evidence::publish(&self.run, &self.dir)?;
+        Ok(())
+    }
+    pub fn finish(mut self) -> Result<PathBuf> {
+        match evidence::source(self.config) {
+            Ok(f) => self.run.source_after = Some(f),
+            Err(e) => self
+                .run
+                .issues
+                .push(format!("cannot revalidate source: {e:#}")),
+        };
+        if self.run.source_after.as_ref() != Some(&self.run.source_before) {
+            self.run
+                .issues
+                .push("source fingerprint changed during measurement".into());
+        }
+        if evidence::fixtures(self.config, &self.run.scenario)
+            .ok()
+            .as_ref()
+            != Some(&self.run.fixture_digest)
+        {
+            self.run
+                .issues
+                .push("fixture fingerprint changed during measurement".into());
+        }
+        if evidence::hash_file(Path::new(&self.run.command[0]))
+            .ok()
+            .as_ref()
+            != self.run.builds.get("native_executable_sha256")
+        {
+            self.run
+                .issues
+                .push("measured executable changed during collection".into());
+        }
+        self.run.raw_artifacts = evidence::raw_artifacts(&self.dir)?;
+        let expected = self.run.scenario.sizes.len() * self.run.scenario.launches;
+        if self.run.trials.len() != expected {
+            self.run.issues.push("incomplete planned launches".into());
+        }
+        if self
+            .run
+            .trials
+            .iter()
+            .chain(&self.run.warmups)
+            .any(|t| t.status != "completed")
+        {
+            self.run
+                .issues
+                .push("one or more launches failed, timed out, or were invalid".into());
+        }
+        self.run.status = if self.run.issues.is_empty() {
+            "completed"
+        } else {
+            "partial"
+        }
+        .into();
+        self.run.analysis = analysis::analyze(&self.run);
+        evidence::publish(&self.run, &self.dir)?;
+        crate::report::write_run(&self.run, &self.dir.join("report.html"))?;
+        Ok(self.dir)
+    }
+}
+fn observe_trial(t: &mut Trial, out: process::Outcome, run: &Run, probes: &Path) -> Result<()> {
+    t.status = out.status;
+    t.exit_code = out.exit_code;
+    t.metrics = out.metrics;
+    let has_probes = fs::read_dir(probes)?.next().is_some();
+    let required = run.scenario.require_probes
+        || run.scenario.validation == Validation::Probe
+        || run.scenario.endpoint != "command_exit"
+        || run.mode == "probe";
+    if has_probes || required {
+        let data = probe::collect(probes, out.pid, &run.scenario.endpoint, t.work_units);
+        t.probes_complete = data.complete;
+        t.output_digest = data.output_digest;
+        t.metrics.extend(data.metrics);
+        t.phases = data.phases;
+        t.computations = data.computations;
+        t.probe_files = data.files;
+        t.issues.extend(data.issues);
+    }
+    t.validation = match run.scenario.validation {
+        Validation::None => "not_configured",
+        Validation::Stdout => {
+            t.output_digest = Some(evidence::hash_file(Path::new(&t.stdout))?);
+            "observed"
+        }
+        Validation::Probe if t.probes_complete => "observed",
+        Validation::Probe => "failed",
+    }
+    .into();
+    if let Some(expected) = &run.scenario.expected_digest {
+        if t.output_digest.as_ref() == Some(&expected.to_lowercase()) {
+            t.validation = "passed".into();
+        } else {
+            t.validation = "failed".into();
+            t.issues.push("expected output digest mismatch".into());
+        }
+    }
+    Ok(())
+}
+pub fn measure(config: &Config, id: &str, variant: &str, mode: &str) -> Result<PathBuf> {
+    let mut s = prepare(config, id, variant, mode)?;
+    'sizes: for size in s.run.scenario.sizes.clone() {
+        for launch in 0..s.run.scenario.warmups {
+            if process::interrupted() {
+                break 'sizes;
+            }
+            s.launch(size, launch, true)?;
+        }
+        for launch in 0..s.run.scenario.launches {
+            if process::interrupted() {
+                break 'sizes;
+            }
+            s.launch(size, launch, false)?;
+        }
+    }
+    s.finish()
+}
+pub fn experiment(
+    config: &Config,
+    id: &str,
+    baseline: &str,
+    candidate: &str,
+    seed: u64,
+) -> Result<(PathBuf, PathBuf, crate::artifacts::Comparison)> {
+    ensure!(baseline != candidate, "experiment variants must differ");
+    ensure!(
+        !config.scenario(id)?.hypothesis.trim().is_empty(),
+        "declare a scenario hypothesis before running a confirmation experiment"
+    );
+    let mut a = prepare(config, id, baseline, "native")?;
+    let mut b = prepare(config, id, candidate, "native")?;
+    let mut random = crate::statistics::Random::new(seed);
+    'sizes: for size in a.run.scenario.sizes.clone() {
+        for i in 0..a.run.scenario.warmups {
+            if process::interrupted() {
+                break 'sizes;
+            }
+            a.launch(size, i, true)?;
+            b.launch(size, i, true)?;
+        }
+        for i in 0..a.run.scenario.launches {
+            if process::interrupted() {
+                break 'sizes;
+            }
+            if random.next_u64() & 1 == 0 {
+                a.launch(size, i, false)?;
+                b.launch(size, i, false)?;
+            } else {
+                b.launch(size, i, false)?;
+                a.launch(size, i, false)?;
+            }
+        }
+    }
+    let ad = a.finish()?;
+    let bd = b.finish()?;
+    let ar = evidence::read_run(&ad)?;
+    let br = evidence::read_run(&bd)?;
+    let mut comparison = analysis::compare(&ar, &br)?;
+    comparison.pairing = format!("randomized_blocked_launch_pairs_seed_{seed}");
+    evidence::write_json(&bd.join("comparison.json"), &comparison)?;
+    crate::report::write_comparison(&comparison, &bd.join("comparison.html"))?;
+    Ok((ad, bd, comparison))
+}
+fn capture_cpu(s: &Session<'_>, perf: PathBuf) -> Result<serde_json::Value> {
+    let profile = s.dir.join("perf.data");
+    let stdout = s.dir.join("profile.stdout");
+    let stderr = s.dir.join("profile.stderr");
+    let size = s.run.scenario.sizes[0];
+    let mut args = vec![
+        perf.to_string_lossy().into(),
+        "record".into(),
+        "-e".into(),
+        "cpu-clock".into(),
+        "-F".into(),
+        "99".into(),
+        "--call-graph".into(),
+        "dwarf".into(),
+        "-o".into(),
+        profile.to_string_lossy().into(),
+        "--".into(),
+    ];
+    args.extend(s.command(size));
+    let profile_env = s.environment(size, false);
+    let outcome = process::execute(
+        &args,
+        &s.config.project_root,
+        &profile_env,
+        &stdout,
+        &stderr,
+        Duration::from_millis(s.run.scenario.timeout_ms),
+    );
+    let mut artifact = serde_json::json!({"schema_version":1,"collector":"perf_record","event":"cpu-clock","frequency_hz":99,"call_graph":"dwarf","scenario_id":s.run.scenario_id,"size":size,"command":args,"builds":s.run.builds,"source_fingerprint":s.run.source_before,"raw_profile":profile,"stdout":stdout,"stderr":stderr,"status":"failed","symbol_coverage":null,"lost_samples":null,"scope":"whole_process_diagnostic_only","native_latency":null});
+    match outcome {
+        Ok(o) => {
+            artifact["status"] = o.status.into();
+        }
+        Err(e) => {
+            artifact["error"] = format!("{e:#}").into();
+        }
+    }
+    if artifact["status"] == "completed"
+        && (!profile.is_file() || fs::metadata(&profile)?.len() == 0)
+    {
+        artifact["status"] = "partial".into();
+        artifact["error"] = "perf succeeded without producing a nonempty raw profile".into();
+    }
+    if artifact["status"] == "completed" {
+        let report = s.dir.join("perf-report.txt");
+        let errors = s.dir.join("perf-report.stderr");
+        let argv = vec![
+            perf.to_string_lossy().into(),
+            "report".into(),
+            "--stdio".into(),
+            "--percent-limit".into(),
+            "0".into(),
+            "--children".into(),
+            "--sort".into(),
+            "symbol,srcline".into(),
+            "-i".into(),
+            profile.to_string_lossy().into(),
+        ];
+        if let Ok(o) = process::execute(
+            &argv,
+            &s.config.project_root,
+            &s.run.effective_env,
+            &report,
+            &errors,
+            Duration::from_secs(60),
+        ) {
+            artifact["symbol_report_status"] = o.status.into();
+            artifact["symbol_report"] = report.to_string_lossy().into();
+        }
+    }
+    Ok(artifact)
+}
+pub fn profile(config: &Config, id: &str, variant: &str) -> Result<PathBuf> {
+    let mut s = prepare(config, id, variant, "diagnostic_cpu")?;
+    let mut artifact = match resolve_executable(
+        "perf",
+        &config.project_root,
+        s.run.effective_env.get("PATH"),
+    ) {
+        Ok(perf) => capture_cpu(&s, perf)?,
+        Err(e) => {
+            serde_json::json!({"schema_version":1,"collector":"perf_record","status":"unsupported","reason":format!("{e:#}"),"native_latency":null})
+        }
+    };
+    let after = evidence::source(config)?;
+    if after != s.run.source_before {
+        artifact["status"] = "partial".into();
+        artifact["error"] = "source changed during collection".into();
+    }
+    evidence::write_json(&s.dir.join("cpu-profile.json"), &artifact)?;
+    crate::report::write_profile(&artifact, &s.dir.join("cpu-profile.html"))?;
+    s.run.raw_artifacts = evidence::raw_artifacts(&s.dir)?;
+    s.run.status = "diagnostic_only".into();
+    s.run.source_after = Some(after);
+    s.run.issues.push("CPU profile is separate from native timing; coverage and lost-sample totals require inspection of raw perf output".into());
+    evidence::publish(&s.run, &s.dir)?;
+    Ok(s.dir)
+}

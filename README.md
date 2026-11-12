@@ -1,0 +1,314 @@
+# Rust Performance Lens
+
+`rplens` measures reproducible workloads, connects CPU/memory/I/O demand to
+semantic work and triggers, and compares a targeted intervention with its baseline.
+It is a Rust CLI and an opt-in probe library. Reports are versioned JSON plus
+standalone HTML; all raw launch output is retained.
+
+The first implementation covers the integrated plan's measurement and investigation
+loop. Detailed allocation/syscall stack collectors, runtime-specific adapters,
+automatic coverage-to-loop mapping, workload reduction, and revision bisection are
+later work. `doctor` reports that boundary explicitly.
+
+## Build and try it
+
+Requires Rust 1.88+ and Cargo. Linux is the primary measurement platform.
+On this NixOS workspace:
+
+```sh
+nix develop path:.
+cargo build --release --locked
+cargo test --all-targets --locked
+cargo clippy --all-targets --locked -- -D warnings
+```
+
+The `path:.` flake reference also works before the new files are committed.
+After entering the shell, run a complete built-in experiment:
+
+```sh
+cargo run --release --bin rplens -- --config examples/fixtures.toml doctor
+cargo run --release --bin rplens -- --config examples/fixtures.toml experiment frequency --candidate fixed
+```
+
+The experiment randomizes the order of baseline/candidate launches within each
+size/launch block. It writes both run directories and a comparison into the
+candidate directory. This example declares **config-load count** as its primary
+resource objective. Its count reduction does not by itself establish a latency win;
+native wall/CPU observations are reported separately.
+
+Other planted scenarios cover quadratic membership scans, repeated derived values,
+allocation churn, and small writes. The `fixed` variant preserves each fixture's
+output. These are instrumented acceptance fixtures, not estimates of real-project
+optimization gains.
+
+```sh
+rplens --config examples/fixtures.toml measure all --variant fixed
+rplens --config examples/fixtures.toml count frequency
+rplens ledger --run target/rplens/fixtures/RUN
+rplens check --run target/rplens/fixtures/RUN
+rplens report --run target/rplens/fixtures/RUN
+```
+
+Use `target/release/rplens` in place of `rplens`, or install it:
+
+```sh
+cargo install --path . --locked --bin rplens
+```
+
+## Measure your project
+
+`rplens init` creates `rplens.toml` without overwriting an existing file. Paths are
+relative to `project_root`, which is relative to the configuration file. A command
+is an argument array, executed directly with no shell interpolation:
+
+```toml
+schema_version = 1
+project_name = "my-rust-project"
+project_root = "."
+output_dir = "target/rplens"
+fingerprint_inputs = ["assets", "tests/data"]
+
+[scenarios.parse]
+command = ["target/release/my-app", "--rows", "{size}"]
+sizes = [100, 1000, 10000]
+work_unit = "rows"
+launches = 7
+warmups = 1
+timeout_ms = 60000
+endpoint = "command_exit"
+validation = "stdout"
+collect_probes = false
+objective = "wall_ms"
+practical_change_percent = 5.0
+hypothesis = "Reuse a prepared lookup table while preserving parsed output."
+
+[scenarios.parse.variants.reuse]
+command = ["target/release/my-app-reuse", "--rows", "{size}"]
+
+[[scenarios.parse.budgets]]
+metric = "wall_ms"
+unit = "ms"
+max = 1000.0
+```
+
+`{size}` and `{variant}` are the only command substitutions. The executable itself
+must exist before a command run. `RPLENS_SIZE` and `RPLENS_VARIANT` also identify the
+selected workload. A fixed `work_units = N` overrides the default work count of
+`size` (use this for idle/no-op workloads with a declared observation unit).
+
+Alternatively, let the runner build one Cargo target and discover its executable
+from Cargo's compiler-artifact JSON. Builds receive the same scenario/variant
+environment settings as launches, including `CARGO_TARGET_DIR` and `RUSTFLAGS`:
+
+```toml
+[scenarios.parse]
+args = ["--rows", "{size}"]
+# ...same obligations as above; do not also set command...
+
+[scenarios.parse.cargo]
+manifest_path = "Cargo.toml"
+package = "my-app"
+bin = "my-app"
+profile = "release"
+features = ["my-feature"]
+```
+
+A Cargo target declares exactly one `bin` or `example`. Builds use `--locked`, so
+prepare the measured project's lockfile first. Builds occur outside measured trials.
+Profile/features are part of comparison compatibility. `args` can also be overridden
+in a variant. Explicit `env` entries are retained for replay; reserve `RPLENS_*` for
+the runner. Variants can change commands, arguments, or configuration through `env`.
+
+`validation = "stdout"` hashes full stdout, so repeated output must be deterministic
+for a comparison. `expected_digest` can additionally enforce a known SHA-256 result.
+With `validation = "none"`, execution/resource collection remains useful, but the
+lens refuses to claim a comparable correctness-preserving improvement. Project
+validators should perform their checks before reporting a probe completion digest.
+
+## Instrument an operation
+
+Depend on this crate and use `rust_performance_lens::probe::Probe`. The probe does
+nothing unless the runner opts in through its environment. A small complete example
+is in `examples/instrumented.rs`:
+
+```rust
+use rust_performance_lens::probe::Probe;
+
+fn workload() -> anyhow::Result<()> {
+    let probe = Probe::from_env()?;
+    probe.start("parse-1", None, "parse", Some("request"))?;
+    let result = b"validated-result";
+    probe.counter("config.loads", "calls", 1.0, Some("config"), Some("request"))?;
+    probe.compute("derive", "input-key", "dependency-v1", result, true, Some("request"))?;
+    probe.end("parse-1")?;
+    probe.finish("result_complete", 1.0, result)?;
+    Ok(())
+}
+```
+
+Declare `validation = "probe"`, `require_probes = true`, and a matching endpoint and
+completed work count in the scenario. Every emitting process must finish its stream;
+the root process must report the requested endpoint and units. A missing footer,
+unfinished interval, conflicting endpoint, lost event, or malformed value makes the
+launch invalid. Counters are additive observations, not snapshots: aggregate hot-loop
+counts locally rather than writing an event on every iteration. Reserved counter
+prefixes are `operation.`, `phase.`, and `compute.`.
+
+Each process writes its own JSONL stream using a process-monotonic clock. Operation
+IDs are unique within a process. Parents must be active and contain child intervals.
+Overlapping children are allowed, but no exclusive parent partition is invented.
+Exclusive metrics for a repeated operation are omitted if any of its intervals
+cannot be partitioned. Process clocks are never merged into a fabricated timeline.
+
+Frequency budgets may select a named operation and trigger:
+
+```toml
+[[scenarios.parse.budgets]]
+metric = "operation.starts"
+unit = "calls"
+operation = "parse"
+trigger = "request"
+max = 1.0
+per_work_unit = true
+```
+
+The SDK's `compute` event records a declared key/dependency version and result digest.
+Repeat observations are **reuse candidates**, not proof of unnecessary work. Call
+`invalidate(operation, key)` when a dependency epoch ends. Conflicting outputs for an
+identity suppress reuse recommendations. Track relevant hidden state and side effects;
+the lens cannot infer purity. `distinct_keys` counts new key/version identities within
+invalidation epochs; reuse distance counts intervening compute-event positions.
+
+Probe storage is bounded (32 MiB / 200,000 events per process stream, 100,000 tracked
+key-state identities). Exceeding limits is incomplete evidence, never sampled success.
+Numeric counter values use finite, nonnegative `f64`; exact large integers beyond
+its integer precision must use a different qualified collector. Native timing with
+probes includes their overhead; no automatic correction is applied. `--no-probes`
+(or `collect_probes = false`) permits an observer-disabled command run, provided
+its endpoint and validation do not require probes. Changing observer configuration
+makes runs incomparable for a production improvement claim.
+
+Async span entries are not logical invocations. Record starts/completions separately
+from polls/wakes, and use explicit trigger IDs. The SDK does not install a tracing
+subscriber or silently change the application's global allocator.
+
+## Compare and confirm
+
+```sh
+rplens compare --baseline runs/A --candidate runs/B --output comparison.json
+rplens --config rplens.toml experiment parse --candidate reuse --seed 42
+rplens check --run runs/B --baseline runs/A
+```
+
+An experiment requires a predeclared scenario `hypothesis`. Optional
+`mechanism_expectation` uses the same fields as one budget to predict a candidate
+bound. Its verdict is reported independently of the primary objective.
+
+The comparator checks project/scenario, contract, fixtures, output equivalence,
+build configuration, machine/toolchain identity, modes, and complete launch pairs.
+Source revisions and executable hashes may change between baseline and candidate;
+each must remain stable during its own run. At least three independent launch pairs
+are needed for an interval. Effects are ratios of means; paired launch-level
+bootstrap resampling produces a 95% interval with a fixed analysis seed. These are
+not request percentiles or a guarantee against measurement bias. Plan repetition
+and practical thresholds before confirmation. Warmups are archived but excluded.
+
+`compare` pairs historical launch indices and explicitly labels that weaker design.
+`experiment` supplies randomized blocked collection. Every size retains its own
+verdict: improved, regressed, no material change, inconclusive, or incomparable.
+No-change controls may be either no material change or inconclusive. More work sizes
+do not justify extrapolating complexity or a capacity ceiling. Inclusive costs and
+candidate sets can overlap; there is no additive universal optimization score.
+
+## CPU profiles and imported evidence
+
+```sh
+rplens --config rplens.toml profile parse --collector cpu
+rplens ingest folded --input stacks.folded --output samples.json
+rplens ingest criterion --input target/criterion --output criterion.json
+rplens ingest coverage --input llvm-cov-export.json --output coverage.json
+```
+
+The Linux CPU adapter uses `perf record` with `cpu-clock`, 99 Hz, DWARF call graphs,
+and a separate whole-process diagnostic run. It retains `perf.data`, a textual
+symbol report when available, stderr, and source/build identity. Permissions and
+collector failures are recorded; no sudo or system-policy change is attempted.
+Symbol coverage and lost-sample totals remain unknown unless assessed from the raw
+profile. The lens does not turn sampled weights into exact call counts. Profile
+runs and imported artifacts cannot pass native-run budget gates.
+
+Imports validate their backend layout and retain the source digest and raw data.
+Criterion imports are estimates of batched iterations, not request p95/p99. LLVM
+coverage imports preserve functions, source spans, region kinds, and instantiations;
+versions 2.0.0, 3.0.0, and 3.1.0 are accepted. They do not infer caller edges,
+trigger counts, or loop trip counts. Automatic `count --collector coverage` is
+intentionally unqualified and returns an explicit error; semantic counters are
+the working count collector. Folded stacks carry imported weights with unknown
+sampling event/loss. Imports are marked `imported_unverified`, not fresh execution.
+
+## Evidence integrity and limits
+
+Every invocation writes a new run directory. `run.json` and its digest sidecar are
+updated between launches; unfinished runs stay incomplete. Final raw stdout, stderr,
+and probe files are individually content-bound and checked when an archive is read.
+Changing or deleting raw evidence invalidates it. Reports can be regenerated.
+Digest binding detects changes; it is not an authenticity signature.
+
+Source fingerprints cover Rust/Cargo inputs under the project root, excluding
+`.git`, `target`, `.direnv`, `node_modules`, and the configured output directory.
+Declare non-Rust inputs, generated assets, and relevant dependencies outside that
+root through `fingerprint_inputs`; declare fixture files through scenario `fixtures`.
+Symlink fixture inputs require explicit real paths. This is a declared-input model,
+not a hermetic build proof. All commands execute trusted project code.
+
+Linux/Unix process measurements use `wait4`: process-launch-to-reap wall time,
+CPU including waited children, lifetime maximum RSS, block I/O operation counts,
+and page faults. RSS is not a concurrent process-tree peak; I/O operations are not
+physical bytes. Unsupported observations remain absent. Selected host load,
+CPU policy/frequency, memory, and pressure observations are archived before/after
+launches; no universal environment-stability certificate is inferred. Keep the host
+quiet, select representative cache conditions, and inspect controls for small wins.
+
+Timeouts and CLI SIGINT/SIGTERM terminate the launched Unix process group and retain
+partial evidence. Commands that deliberately detach into new sessions are outside
+that cleanup boundary. Source/fixture/executable changes during measurement invalidate
+the run. Windows has a wall-time fallback with limited cleanup/resources and is not
+qualified as a first-release measurement platform.
+
+Execution statuses, evidence completeness, budgets, mechanism predictions, and
+comparison outcomes are separate. `measure`/`count` collect report-only evidence:
+budget excess does not turn successful publication into a process failure. Use
+`check` for enforcement. Exit codes are 0 for success, 1 for configuration/runtime
+errors, 2 for failed/incomplete evidence or a rejected/regressed comparison, and
+3 for an inconclusive comparison. CLI cancellation may return 130 when observed
+between scenario launches. An undeclared budget is not an inferred performance pass.
+
+The plan and research documents live in `docs/`; that directory is ignored by Git
+as requested. Implementation instructions, public contracts, and supported limits
+are kept here so they remain part of the tracked project.
+
+An endpoint validates that the requested completion occurred. It does not change a
+metric's timing scope: `wall_ms` always measures launch-to-reap, and a named
+`phase.inclusive_ms` interval describes that phase. Select the metric matching the
+budget you intend to enforce. CPU profiles also provide `cpu-profile.html`, with
+the raw perf source/symbol report when supported by the backend.
+
+## Quality checks
+
+`rqlens.toml` measures `src`, `tests`, and `examples` with the local Rust Quality
+Lens checkout. Its output stays under ignored `target/quality-review/current`.
+Use a shell with rust-analyzer and cargo-llvm-cov plus matching LLVM tools for
+semantic architecture and coverage measurements. In this workspace:
+
+```sh
+nix develop ../rust-quality-lens
+lens=../rust-quality-lens/target/release/rqlens
+for producer in hotspots clones escape-hatches reliability locality leverage module-cohesion test-quality coverage; do
+  "$lens" measure "$producer" --config rqlens.toml
+done
+```
+
+The coverage producer runs the full test suite. Syntax/architecture findings are
+advisory; inspect each artifact's confidence and unsupported-input fields. A
+repository without a Git commit has an incomplete input fingerprint even when
+its syntax rows and dynamic coverage measurements complete successfully.

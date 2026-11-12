@@ -1,0 +1,41 @@
+[package]
+name = "rust-performance-lens"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Reproducible performance investigations for Rust projects"
+license = "MIT"
+default-run = "rplens"
+
+[lib]
+name = "rust_performance_lens"
+
+[[bin]]
+name = "rplens"
+path = "src/main.rs"
+
+[[bin]]
+name = "rplens-fixture"
+path = "src/bin/fixture.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.8"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+debug = "line-tables-only"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"

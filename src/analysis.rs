@@ -1,0 +1,516 @@
+use crate::{
+    artifacts::{
+        Analysis, BudgetVerdict, Comparison, ComparisonPoint, Finding, LedgerRow, MechanismChange,
+        Metric, Run, Scaling, ScalingPoint, ScalingStep, Trial,
+    },
+    config::{Budget, Validation},
+    statistics,
+};
+use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet};
+
+type ComparisonResult<T> = std::result::Result<T, String>;
+
+type Identity<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    Option<&'a str>,
+    Option<&'a str>,
+    u64,
+);
+fn metric_key(m: &Metric, size: u64) -> Identity<'_> {
+    (
+        &m.name,
+        &m.unit,
+        &m.scope,
+        &m.collector,
+        m.operation.as_deref(),
+        m.trigger.as_deref(),
+        size,
+    )
+}
+fn row_key(r: &LedgerRow) -> Identity<'_> {
+    (
+        &r.metric,
+        &r.unit,
+        &r.scope,
+        &r.collector,
+        r.operation.as_deref(),
+        r.trigger.as_deref(),
+        r.size,
+    )
+}
+fn ready(run: &Run) -> bool {
+    run.status == "completed"
+        && run.issues.is_empty()
+        && run.source_after.as_ref() == Some(&run.source_before)
+}
+
+pub fn select_metric(
+    t: &Trial,
+    name: &str,
+    unit: Option<&str>,
+    operation: Option<&str>,
+    trigger: Option<&str>,
+) -> Option<(f64, String)> {
+    let mut values = t.metrics.iter().filter(|m| {
+        m.name == name
+            && unit.is_none_or(|u| m.unit == u)
+            && operation.is_none_or(|o| m.operation.as_deref() == Some(o))
+            && trigger.is_none_or(|v| m.trigger.as_deref() == Some(v))
+    });
+    let first = values.next()?;
+    let value = values.try_fold(first.value, |sum, m| {
+        (m.unit == first.unit && m.scope == first.scope && m.collector == first.collector)
+            .then_some(sum + m.value)
+    })?;
+    value.is_finite().then(|| (value, first.unit.clone()))
+}
+fn budget_value(t: &Trial, b: &Budget) -> Option<f64> {
+    let (v, _) = select_metric(
+        t,
+        &b.metric,
+        Some(&b.unit),
+        b.operation.as_deref(),
+        b.trigger.as_deref(),
+    )?;
+    let value = if b.per_work_unit { v / t.work_units } else { v };
+    value.is_finite().then_some(value)
+}
+fn budget_verdict(run: &Run, budget: &Budget, size: u64) -> BudgetVerdict {
+    let trials: Vec<_> = run.trials.iter().filter(|t| t.size == size).collect();
+    let values: Vec<_> = trials
+        .iter()
+        .filter(|t| t.status == "completed")
+        .filter_map(|t| budget_value(t, budget))
+        .collect();
+    let launches: BTreeSet<_> = trials.iter().map(|t| t.launch).collect();
+    let complete = ready(run)
+        && values.len() == run.scenario.launches
+        && launches.len() == run.scenario.launches
+        && trials.len() == values.len();
+    let max = values.iter().copied().reduce(f64::max);
+    let status = match (complete, max) {
+        (false, _) => "incomplete",
+        (true, Some(v)) if v > budget.max => "excess",
+        _ => "within_budget",
+    };
+    BudgetVerdict {
+        budget: budget.clone(),
+        size,
+        status: status.into(),
+        observed_min: values.iter().copied().reduce(f64::min),
+        observed_max: max,
+        observed_trials: values.len(),
+        expected_trials: run.scenario.launches,
+        reason: (!complete).then(|| {
+            "missing/incompatible metric, failed launch, changed inputs, or incomplete run".into()
+        }),
+    }
+}
+fn finding(
+    kind: &str,
+    severity: &str,
+    operation: Option<&str>,
+    message: String,
+    next: &str,
+    ids: Vec<String>,
+) -> Finding {
+    Finding {
+        kind: kind.into(),
+        severity: severity.into(),
+        operation: operation.map(str::to_owned),
+        message,
+        next_experiment: next.into(),
+        trial_ids: ids,
+    }
+}
+fn budget_finding(run: &Run, v: &BudgetVerdict) -> Finding {
+    let b = &v.budget;
+    let ids = run
+        .trials
+        .iter()
+        .filter(|t| t.size == v.size && budget_value(t, b).is_some_and(|x| x > b.max))
+        .map(|t| t.id.clone())
+        .collect();
+    finding(
+        "budget_excess",
+        "violation",
+        b.operation.as_deref(),
+        format!(
+            "{} at size {} exceeds declared max {} {}{}",
+            b.metric,
+            v.size,
+            b.max,
+            b.unit,
+            if b.per_work_unit {
+                " per work unit"
+            } else {
+                ""
+            }
+        ),
+        "Inspect triggering operations and test a single change preserving correctness, freshness, and completion.",
+        ids,
+    )
+}
+fn reuse_findings(t: &Trial) -> Vec<Finding> {
+    let conflicts: BTreeSet<_> = t
+        .computations
+        .iter()
+        .filter(|c| c.conflicts > 0)
+        .map(|c| c.operation.as_str())
+        .collect();
+    t.computations.iter().filter_map(|c|{
+        let(kind,severity,message,next)=if c.conflicts>0{
+            ("reuse_conflict","warning","Identical key/dependency version produced different results; reuse is unsafe under this identity.".into(),"Identify hidden state or nondeterminism and correct dependency/invalidation keys before caching.")
+        }else if c.eligible_repeats>0&&!conflicts.contains(c.operation.as_str()){
+            ("reuse_candidate","hypothesis",format!("{} repeated computations have matching key, dependency version and result, with declared reuse eligibility",c.eligible_repeats),"Test bounded memoization or narrower recomputation; validate invalidation, native effect and retained memory. Candidate sets can overlap frequency findings; do not sum savings.")
+        }else{return None};
+        Some(finding(kind,severity,Some(&c.operation),message,next,vec![t.id.clone()]))
+    }).collect()
+}
+fn ledger(run: &Run) -> Vec<LedgerRow> {
+    let mut groups: BTreeMap<Identity<'_>, BTreeMap<usize, (f64, f64)>> = BTreeMap::new();
+    for t in run.trials.iter().filter(|t| t.status == "completed") {
+        let mut totals: BTreeMap<Identity<'_>, f64> = BTreeMap::new();
+        for m in &t.metrics {
+            *totals.entry(metric_key(m, t.size)).or_default() += m.value;
+        }
+        for (k, v) in totals {
+            groups
+                .entry(k)
+                .or_default()
+                .insert(t.launch, (v, t.work_units));
+        }
+    }
+    groups
+        .into_iter()
+        .filter_map(
+            |((metric, unit, scope, collector, operation, trigger, size), values)| {
+                let raw: Vec<_> = values.values().map(|(v, _)| *v).collect();
+                let normalized: Vec<_> = values.values().map(|(v, u)| v / u).collect();
+                if raw.iter().chain(&normalized).any(|v| !v.is_finite()) {
+                    return None;
+                }
+                Some(LedgerRow {
+                    metric: metric.into(),
+                    unit: unit.into(),
+                    scope: scope.into(),
+                    collector: collector.into(),
+                    operation: operation.map(str::to_owned),
+                    trigger: trigger.map(str::to_owned),
+                    size,
+                    median: statistics::median(&raw),
+                    min: raw.iter().copied().reduce(f64::min)?,
+                    max: raw.iter().copied().reduce(f64::max)?,
+                    per_work_unit: statistics::median(&normalized),
+                    observations: raw.len(),
+                    complete: ready(run) && raw.len() == run.scenario.launches,
+                })
+            },
+        )
+        .collect()
+}
+fn scaling_step(pair: &[&LedgerRow]) -> ScalingStep {
+    let (a, b) = (pair[0], pair[1]);
+    let ratio = b.size as f64 / a.size as f64;
+    let demand = (a.median > 0.0).then(|| b.median / a.median);
+    ScalingStep {
+        from: a.size,
+        to: b.size,
+        workload_ratio: ratio,
+        demand_ratio: demand,
+        observed_exponent: demand.filter(|v| *v > 0.0).map(|v| v.ln() / ratio.ln()),
+    }
+}
+fn scaling(ledger: &[LedgerRow]) -> Vec<Scaling> {
+    let mut groups: BTreeMap<_, Vec<&LedgerRow>> = BTreeMap::new();
+    for r in ledger.iter().filter(|r| r.complete) {
+        groups
+            .entry((&r.metric, &r.unit, &r.operation, &r.trigger))
+            .or_default()
+            .push(r);
+    }
+    groups
+        .into_values()
+        .filter_map(|mut rows| {
+            rows.sort_by_key(|r| r.size);
+            let first = rows[0];
+            if rows.len() < 2
+                || rows
+                    .iter()
+                    .any(|r| r.scope != first.scope || r.collector != first.collector)
+            {
+                return None;
+            }
+            Some(Scaling {
+                metric: first.metric.clone(),
+                unit: first.unit.clone(),
+                operation: first.operation.clone(),
+                trigger: first.trigger.clone(),
+                points: rows
+                    .iter()
+                    .map(|r| ScalingPoint {
+                        size: r.size,
+                        median: r.median,
+                        min: r.min,
+                        max: r.max,
+                        trials: r.observations,
+                    })
+                    .collect(),
+                adjacent: rows.windows(2).map(scaling_step).collect(),
+            })
+        })
+        .collect()
+}
+pub fn analyze(run: &Run) -> Analysis {
+    let budgets: Vec<_> = run
+        .scenario
+        .budgets
+        .iter()
+        .flat_map(|b| {
+            run.scenario
+                .sizes
+                .iter()
+                .map(move |size| budget_verdict(run, b, *size))
+        })
+        .collect();
+    let mut findings: Vec<_> = budgets
+        .iter()
+        .filter(|v| v.status == "excess")
+        .map(|v| budget_finding(run, v))
+        .collect();
+    findings.extend(
+        run.trials
+            .iter()
+            .filter(|t| t.status == "completed")
+            .flat_map(reuse_findings),
+    );
+    let ledger = ledger(run);
+    let scaling = scaling(&ledger);
+    for s in scaling.iter().filter(|s| {
+        s.adjacent
+            .iter()
+            .any(|p| p.observed_exponent.is_some_and(|e| e > 1.2))
+    }) {
+        findings.push(finding("scaling_candidate","hypothesis",s.operation.as_deref(),format!("{} shows superlinear growth over at least one observed size step; this does not prove complexity or unnecessary work",s.metric),"Inspect the growing phase/loop, vary distributions, and compare an algorithm or representation change with equivalent output.",run.trials.iter().map(|t|t.id.clone()).collect()));
+    }
+    Analysis {
+        budgets,
+        findings,
+        scaling,
+        ledger,
+    }
+}
+pub fn gate(run: &Run) -> bool {
+    ready(run)
+        && run
+            .analysis
+            .budgets
+            .iter()
+            .all(|b| b.status == "within_budget")
+}
+fn compatibility(a: &Run, b: &Run) -> Vec<String> {
+    [
+        (
+            a.generator_version == b.generator_version,
+            "generator version mismatch",
+        ),
+        (
+            ready(a) && ready(b),
+            "runs must be complete, inputs stable and issues resolved",
+        ),
+        (
+            a.mode == b.mode && matches!(a.mode.as_str(), "native" | "probe"),
+            "run modes differ or are diagnostic-only",
+        ),
+        (
+            a.project == b.project && a.scenario_id == b.scenario_id,
+            "project/scenario mismatch",
+        ),
+        (
+            a.contract_digest == b.contract_digest,
+            "scenario contract mismatch",
+        ),
+        (
+            a.fixture_digest == b.fixture_digest,
+            "fixture digest mismatch",
+        ),
+        (
+            a.environment == b.environment,
+            "machine, toolchain or build environment mismatch",
+        ),
+        (
+            a.scenario.validation != Validation::None && b.scenario.validation != Validation::None,
+            "output equivalence validation was not configured",
+        ),
+    ]
+    .into_iter()
+    .filter(|(ok, _)| !*ok)
+    .map(|(_, reason)| reason.into())
+    .collect()
+}
+fn launch_pairs<'a>(
+    a: &'a Run,
+    b: &'a Run,
+    size: u64,
+) -> ComparisonResult<Vec<(&'a Trial, &'a Trial)>> {
+    let index = |r: &'a Run| -> ComparisonResult<BTreeMap<usize, &'a Trial>> {
+        let mut map = BTreeMap::new();
+        for t in r.trials.iter().filter(|t| t.size == size) {
+            if t.launch >= r.scenario.launches || map.insert(t.launch, t).is_some() {
+                return Err("duplicate or out-of-range launch identity".into());
+            }
+        }
+        if map.len() != r.scenario.launches {
+            return Err("planned pair coverage mismatch".into());
+        }
+        Ok(map)
+    };
+    let at = index(a)?;
+    let bt = index(b)?;
+    if at.keys().ne(bt.keys()) {
+        return Err("planned pair coverage mismatch".into());
+    }
+    Ok(at.into_iter().map(|(launch, t)| (t, bt[&launch])).collect())
+}
+fn pair_values(t: &Trial, u: &Trial, metric: &str) -> ComparisonResult<(f64, f64, String)> {
+    if t.status != "completed"
+        || u.status != "completed"
+        || t.validation == "failed"
+        || u.validation == "failed"
+    {
+        return Err("invalid launch in comparison".into());
+    }
+    if t.output_digest.is_none() || t.output_digest != u.output_digest {
+        return Err("output mismatch or missing validation".into());
+    }
+    match (
+        select_metric(t, metric, None, None, None),
+        select_metric(u, metric, None, None, None),
+    ) {
+        (Some((x, xu)), Some((y, yu))) if xu == yu => Ok((x, y, xu)),
+        _ => Err("missing or incompatible objective metric".into()),
+    }
+}
+fn verdict(interval: Option<[f64; 2]>, threshold: f64) -> &'static str {
+    match interval {
+        None => "inconclusive",
+        Some([_, hi]) if hi < -threshold => "improved",
+        Some([lo, _]) if lo > threshold => "regressed",
+        Some([lo, hi]) if lo >= -threshold && hi <= threshold => "no_material_change",
+        _ => "inconclusive",
+    }
+}
+fn compare_size(a: &Run, b: &Run, size: u64) -> ComparisonResult<ComparisonPoint> {
+    let pairs = launch_pairs(a, b, size)?;
+    let values: Vec<_> = pairs
+        .iter()
+        .map(|(t, u)| pair_values(t, u, &a.scenario.objective))
+        .collect::<ComparisonResult<_>>()?;
+    let unit = values.first().map(|v| v.2.as_str()).unwrap_or("");
+    if values.iter().any(|v| v.2 != unit) {
+        return Err("objective units varied across launches".into());
+    }
+    let digests: BTreeSet<_> = pairs
+        .iter()
+        .map(|(t, _)| t.output_digest.as_deref())
+        .collect();
+    if digests.len() != 1 {
+        return Err("output varied across repeated launches".into());
+    }
+    let av: Vec<_> = values.iter().map(|v| v.0).collect();
+    let bv: Vec<_> = values.iter().map(|v| v.1).collect();
+    let estimate = statistics::paired_interval(&av, &bv);
+    Ok(ComparisonPoint {
+        size,
+        pairs: av.len(),
+        unit: unit.into(),
+        status: verdict(estimate.map(|v| v.1), a.scenario.practical_change_percent).into(),
+        baseline_mean: (!av.is_empty()).then(|| statistics::mean(&av)),
+        candidate_mean: (!bv.is_empty()).then(|| statistics::mean(&bv)),
+        change_percent: estimate.map(|v| v.0),
+        interval_percent: estimate.map(|v| v.1),
+        confidence_level: 0.95,
+    })
+}
+fn mechanism_changes(a: &Run, b: &Run) -> Vec<MechanismChange> {
+    let candidate: BTreeMap<_, _> = b
+        .analysis
+        .ledger
+        .iter()
+        .filter(|r| r.complete)
+        .map(|r| (row_key(r), r))
+        .collect();
+    a.analysis
+        .ledger
+        .iter()
+        .filter(|r| r.complete)
+        .filter_map(|x| {
+            let y = candidate.get(&row_key(x))?;
+            Some(MechanismChange {
+                metric: x.metric.clone(),
+                unit: x.unit.clone(),
+                operation: x.operation.clone(),
+                trigger: x.trigger.clone(),
+                size: x.size,
+                baseline_median: x.median,
+                candidate_median: y.median,
+            })
+        })
+        .collect()
+}
+fn mechanism_verdict(run: &Run) -> &'static str {
+    let Some(b) = &run.scenario.mechanism_expectation else {
+        return "not_declared";
+    };
+    let values: Option<Vec<_>> = run.trials.iter().map(|t| budget_value(t, b)).collect();
+    match values {
+        None => "incomplete",
+        Some(v) if v.iter().all(|x| *x <= b.max) => "observed_as_predicted",
+        _ => "not_observed_as_predicted",
+    }
+}
+fn overall(points: &[ComparisonPoint]) -> &'static str {
+    ["regressed", "inconclusive", "improved"]
+        .into_iter()
+        .find(|s| points.iter().any(|p| p.status == *s))
+        .unwrap_or(if points.is_empty() {
+            "inconclusive"
+        } else {
+            "no_material_change"
+        })
+}
+pub fn compare(a: &Run, b: &Run) -> Result<Comparison> {
+    let mut out = Comparison {
+        schema_version: 1,
+        baseline: a.run_id.clone(),
+        candidate: b.run_id.clone(),
+        status: "incomparable".into(),
+        issues: compatibility(a, b),
+        metric: a.scenario.objective.clone(),
+        practical_change_percent: a.scenario.practical_change_percent,
+        points: vec![],
+        mechanism_changes: vec![],
+        pairing: "historical_launch_index_pairs_not_randomized".into(),
+        hypothesis: a.scenario.hypothesis.clone(),
+        mechanism_verdict: "not_declared".into(),
+    };
+    if !out.issues.is_empty() {
+        return Ok(out);
+    }
+    for size in &a.scenario.sizes {
+        match compare_size(a, b, *size) {
+            Ok(p) => out.points.push(p),
+            Err(e) => out.issues.push(format!("size {size}: {e}")),
+        }
+    }
+    if out.issues.is_empty() {
+        out.mechanism_changes = mechanism_changes(a, b);
+        out.mechanism_verdict = mechanism_verdict(b).into();
+        out.status = overall(&out.points).into();
+    }
+    Ok(out)
+}

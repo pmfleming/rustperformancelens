@@ -1,0 +1,25 @@
+schema_version = 1
+project_name = "my-rust-project"
+project_root = "."
+output_dir = "target/rplens"
+# Declare non-Rust inputs that affect results (assets, generators, fixtures).
+fingerprint_inputs = []
+
+[scenarios.operation]
+command = ["path-to-your-binary", "{size}"]
+sizes = [100, 1000, 10000]
+work_unit = "items"
+launches = 5
+timeout_ms = 60000
+endpoint = "command_exit"
+validation = "stdout"
+objective = "wall_ms"
+practical_change_percent = 5.0
+
+# To use the SDK, set validation = "probe", require_probes = true,
+# and an endpoint matching Probe::finish. Define real obligations, e.g.:
+# [[scenarios.operation.budgets]]
+# metric = "config.loads"
+# unit = "calls"
+# max = 1.0
+# operation = "config"

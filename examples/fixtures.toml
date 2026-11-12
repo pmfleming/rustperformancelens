@@ -1,0 +1,102 @@
+schema_version = 1
+project_name = "lens-acceptance-fixtures"
+project_root = ".."
+output_dir = "target/rplens/fixtures"
+
+[scenarios.frequency]
+args = ["frequency"]
+sizes = [64, 512, 4096]
+launches = 5
+endpoint = "operation_complete"
+validation = "probe"
+require_probes = true
+objective = "config.loads"
+hypothesis = "Hoisting unchanged initialization reduces config loads to one while preserving the result."
+[scenarios.frequency.cargo]
+bin = "rplens-fixture"
+profile = "release"
+[scenarios.frequency.variants.fixed]
+env = { FIXTURE_CONTROL = "fixed" }
+[scenarios.frequency.mechanism_expectation]
+metric = "config.loads"
+unit = "calls"
+max = 1.0
+[[scenarios.frequency.budgets]]
+metric = "config.loads"
+unit = "calls"
+max = 1.0
+operation = "config"
+trigger = "row"
+
+[scenarios.loop]
+args = ["loop"]
+sizes = [128, 512, 2048]
+launches = 5
+endpoint = "operation_complete"
+validation = "probe"
+require_probes = true
+objective = "wall_ms"
+hypothesis = "Indexed membership removes repeated scans on the same input."
+[scenarios.loop.cargo]
+bin = "rplens-fixture"
+[scenarios.loop.variants.fixed]
+env = { FIXTURE_CONTROL = "fixed" }
+[[scenarios.loop.budgets]]
+metric = "loop.comparisons"
+unit = "iterations"
+max = 1.0
+per_work_unit = true
+
+[scenarios.redundant]
+args = ["redundant"]
+sizes = [64, 512, 4096]
+launches = 5
+endpoint = "operation_complete"
+validation = "probe"
+require_probes = true
+objective = "derive.calls"
+hypothesis = "Memoization reduces derive executions to eight distinct keys in the unchanged dependency version."
+[scenarios.redundant.cargo]
+bin = "rplens-fixture"
+[scenarios.redundant.variants.fixed]
+env = { FIXTURE_CONTROL = "fixed" }
+[[scenarios.redundant.budgets]]
+metric = "derive.calls"
+unit = "calls"
+max = 8.0
+
+[scenarios.memory]
+args = ["memory"]
+sizes = [64, 512, 4096]
+launches = 5
+endpoint = "operation_complete"
+validation = "probe"
+require_probes = true
+objective = "allocation.calls"
+hypothesis = "Reusing one buffer eliminates per-row buffer allocations while preserving output."
+[scenarios.memory.cargo]
+bin = "rplens-fixture"
+[scenarios.memory.variants.fixed]
+env = { FIXTURE_CONTROL = "fixed" }
+[[scenarios.memory.budgets]]
+metric = "allocation.calls"
+unit = "allocations"
+max = 1.0
+
+[scenarios.io]
+args = ["io"]
+sizes = [16, 64, 256]
+launches = 3
+endpoint = "operation_complete"
+validation = "probe"
+require_probes = true
+objective = "io.write_calls"
+hypothesis = "Batching writes reduces call count under this fixture's end-of-batch durability contract."
+[scenarios.io.cargo]
+bin = "rplens-fixture"
+[scenarios.io.variants.fixed]
+env = { FIXTURE_CONTROL = "fixed" }
+[[scenarios.io.budgets]]
+metric = "io.write_calls"
+unit = "calls"
+max = 1.0

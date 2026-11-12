@@ -6,10 +6,17 @@ pub fn median(values: &[f64]) -> f64 {
     if n == 0 {
         return f64::NAN;
     }
-    (v[(n - 1) / 2] + v[n / 2]) / 2.0
+    v[(n - 1) / 2].midpoint(v[n / 2])
 }
 pub fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
+    if values.iter().any(|v| !v.is_finite()) {
+        return f64::NAN;
+    }
+    let scale = values.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    if scale == 0.0 && !values.is_empty() {
+        return 0.0;
+    }
+    values.iter().map(|v| v / scale).sum::<f64>() / values.len() as f64 * scale
 }
 pub struct Random(u64);
 impl Random {
@@ -34,6 +41,20 @@ pub fn paired_interval(a: &[f64], b: &[f64]) -> Option<(f64, [f64; 2])> {
         return None;
     }
     let effect = (mean(b) / mean(a) - 1.0) * 100.0;
+    if !effect.is_finite() {
+        return None;
+    }
+    // Identical values within each sample have a point-mass resampling distribution.
+    if a.iter().all(|v| *v == a[0]) && b.iter().all(|v| *v == b[0]) {
+        return Some((effect, [effect, effect]));
+    }
+    // Normalize once so resampled sums cannot overflow on finite observations.
+    let scale = a.iter().chain(b).copied().fold(0.0, f64::max);
+    let pairs: Vec<_> = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| (a / scale, b / scale))
+        .collect();
     let mut random = Random::new(0xc0ffee);
     let mut effects = Vec::with_capacity(4000);
     for _ in 0..4000 {
@@ -41,11 +62,14 @@ pub fn paired_interval(a: &[f64], b: &[f64]) -> Option<(f64, [f64; 2])> {
         let mut candidate = 0.0;
         for _ in 0..a.len() {
             let i = (random.next_u64() % a.len() as u64) as usize;
-            base += a[i];
-            candidate += b[i];
+            base += pairs[i].0;
+            candidate += pairs[i].1;
         }
         if base > 0.0 {
-            effects.push((candidate / base - 1.0) * 100.0);
+            let change = (candidate / base - 1.0) * 100.0;
+            if change.is_finite() {
+                effects.push(change);
+            }
         }
     }
     if effects.len() < 3900 {

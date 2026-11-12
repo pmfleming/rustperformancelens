@@ -10,6 +10,7 @@ use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 
 type ComparisonResult<T> = std::result::Result<T, String>;
+type Provenance<'a> = (&'a str, &'a str, &'a str);
 
 type Identity<'a> = (
     &'a str,
@@ -46,6 +47,41 @@ fn ready(run: &Run) -> bool {
     run.status == "completed"
         && run.issues.is_empty()
         && run.source_after.as_ref() == Some(&run.source_before)
+        && complete_plan(run)
+}
+fn complete_plan(run: &Run) -> bool {
+    let sizes: BTreeSet<_> = run.scenario.sizes.iter().copied().collect();
+    if sizes.is_empty()
+        || sizes.contains(&0)
+        || sizes.len() != run.scenario.sizes.len()
+        || run.scenario.launches == 0
+    {
+        return false;
+    }
+    let valid = |trials: &[Trial], launches: usize| {
+        let mut identities = BTreeSet::new();
+        trials.len() == sizes.len().saturating_mul(launches)
+            && trials.iter().all(|t| {
+                sizes.contains(&t.size)
+                    && t.launch < launches
+                    && identities.insert((t.size, t.launch))
+                    && t.status == "completed"
+                    && t.issues.is_empty()
+                    && t.work_units.is_finite()
+                    && t.work_units > 0.0
+                    && t.work_units == run.scenario.units(t.size)
+                    && t.validation != "failed"
+                    && (run.scenario.validation == Validation::None || t.output_digest.is_some())
+                    && (!(run.scenario.require_probes
+                        || run.scenario.validation == Validation::Probe
+                        || run.mode == "probe")
+                        || t.probes_complete)
+                    && t.metrics
+                        .iter()
+                        .all(|m| m.value.is_finite() && m.value >= 0.0)
+            })
+    };
+    valid(&run.trials, run.scenario.launches) && valid(&run.warmups, run.scenario.warmups)
 }
 
 pub fn select_metric(
@@ -55,6 +91,16 @@ pub fn select_metric(
     operation: Option<&str>,
     trigger: Option<&str>,
 ) -> Option<(f64, String)> {
+    observed_metric(t, name, unit, operation, trigger)
+        .map(|(value, (unit, _, _))| (value, unit.into()))
+}
+fn observed_metric<'a>(
+    t: &'a Trial,
+    name: &str,
+    unit: Option<&str>,
+    operation: Option<&str>,
+    trigger: Option<&str>,
+) -> Option<(f64, Provenance<'a>)> {
     let mut values = t.metrics.iter().filter(|m| {
         m.name == name
             && unit.is_none_or(|u| m.unit == u)
@@ -62,14 +108,23 @@ pub fn select_metric(
             && trigger.is_none_or(|v| m.trigger.as_deref() == Some(v))
     });
     let first = values.next()?;
+    if !first.value.is_finite() || first.value < 0.0 {
+        return None;
+    }
     let value = values.try_fold(first.value, |sum, m| {
-        (m.unit == first.unit && m.scope == first.scope && m.collector == first.collector)
+        (m.unit == first.unit
+            && m.scope == first.scope
+            && m.collector == first.collector
+            && m.value.is_finite()
+            && m.value >= 0.0)
             .then_some(sum + m.value)
     })?;
-    value.is_finite().then(|| (value, first.unit.clone()))
+    value
+        .is_finite()
+        .then_some((value, (&first.unit, &first.scope, &first.collector)))
 }
 fn budget_value(t: &Trial, b: &Budget) -> Option<f64> {
-    let (v, _) = select_metric(
+    let (v, _) = observed_metric(
         t,
         &b.metric,
         Some(&b.unit),
@@ -79,7 +134,7 @@ fn budget_value(t: &Trial, b: &Budget) -> Option<f64> {
     let value = if b.per_work_unit { v / t.work_units } else { v };
     value.is_finite().then_some(value)
 }
-fn budget_verdict(run: &Run, budget: &Budget, size: u64) -> BudgetVerdict {
+fn budget_verdict(run: &Run, budget: &Budget, size: u64, ready: bool) -> BudgetVerdict {
     let trials: Vec<_> = run.trials.iter().filter(|t| t.size == size).collect();
     let values: Vec<_> = trials
         .iter()
@@ -87,7 +142,7 @@ fn budget_verdict(run: &Run, budget: &Budget, size: u64) -> BudgetVerdict {
         .filter_map(|t| budget_value(t, budget))
         .collect();
     let launches: BTreeSet<_> = trials.iter().map(|t| t.launch).collect();
-    let complete = ready(run)
+    let complete = ready
         && values.len() == run.scenario.launches
         && launches.len() == run.scenario.launches
         && trials.len() == values.len();
@@ -171,7 +226,7 @@ fn reuse_findings(t: &Trial) -> Vec<Finding> {
         Some(finding(kind,severity,Some(&c.operation),message,next,vec![t.id.clone()]))
     }).collect()
 }
-fn ledger(run: &Run) -> Vec<LedgerRow> {
+fn ledger(run: &Run, ready: bool) -> Vec<LedgerRow> {
     let mut groups: BTreeMap<Identity<'_>, BTreeMap<usize, (f64, f64)>> = BTreeMap::new();
     for t in run.trials.iter().filter(|t| t.status == "completed") {
         let mut totals: BTreeMap<Identity<'_>, f64> = BTreeMap::new();
@@ -207,7 +262,7 @@ fn ledger(run: &Run) -> Vec<LedgerRow> {
                     max: raw.iter().copied().reduce(f64::max)?,
                     per_work_unit: statistics::median(&normalized),
                     observations: raw.len(),
-                    complete: ready(run) && raw.len() == run.scenario.launches,
+                    complete: ready && raw.len() == run.scenario.launches,
                 })
             },
         )
@@ -216,13 +271,18 @@ fn ledger(run: &Run) -> Vec<LedgerRow> {
 fn scaling_step(pair: &[&LedgerRow]) -> ScalingStep {
     let (a, b) = (pair[0], pair[1]);
     let ratio = b.size as f64 / a.size as f64;
-    let demand = (a.median > 0.0).then(|| b.median / a.median);
+    let demand = (a.median > 0.0)
+        .then(|| b.median / a.median)
+        .filter(|v| v.is_finite());
     ScalingStep {
         from: a.size,
         to: b.size,
         workload_ratio: ratio,
         demand_ratio: demand,
-        observed_exponent: demand.filter(|v| *v > 0.0).map(|v| v.ln() / ratio.ln()),
+        observed_exponent: demand
+            .filter(|v| *v > 0.0 && ratio > 1.0)
+            .map(|v| v.ln() / ratio.ln())
+            .filter(|v| v.is_finite()),
     }
 }
 fn scaling(ledger: &[LedgerRow]) -> Vec<Scaling> {
@@ -266,6 +326,7 @@ fn scaling(ledger: &[LedgerRow]) -> Vec<Scaling> {
         .collect()
 }
 pub fn analyze(run: &Run) -> Analysis {
+    let ready = ready(run);
     let budgets: Vec<_> = run
         .scenario
         .budgets
@@ -274,7 +335,7 @@ pub fn analyze(run: &Run) -> Analysis {
             run.scenario
                 .sizes
                 .iter()
-                .map(move |size| budget_verdict(run, b, *size))
+                .map(move |size| budget_verdict(run, b, *size, ready))
         })
         .collect();
     let mut findings: Vec<_> = budgets
@@ -288,7 +349,7 @@ pub fn analyze(run: &Run) -> Analysis {
             .filter(|t| t.status == "completed")
             .flat_map(reuse_findings),
     );
-    let ledger = ledger(run);
+    let ledger = ledger(run, ready);
     let scaling = scaling(&ledger);
     for s in scaling.iter().filter(|s| {
         s.adjacent
@@ -306,11 +367,12 @@ pub fn analyze(run: &Run) -> Analysis {
 }
 pub fn gate(run: &Run) -> bool {
     ready(run)
-        && run
-            .analysis
-            .budgets
-            .iter()
-            .all(|b| b.status == "within_budget")
+        && run.scenario.budgets.iter().all(|b| {
+            run.scenario
+                .sizes
+                .iter()
+                .all(|size| budget_verdict(run, b, *size, true).status == "within_budget")
+        })
 }
 fn compatibility(a: &Run, b: &Run) -> Vec<String> {
     [
@@ -376,7 +438,11 @@ fn launch_pairs<'a>(
     }
     Ok(at.into_iter().map(|(launch, t)| (t, bt[&launch])).collect())
 }
-fn pair_values(t: &Trial, u: &Trial, metric: &str) -> ComparisonResult<(f64, f64, String)> {
+fn pair_values<'a>(
+    t: &'a Trial,
+    u: &'a Trial,
+    metric: &str,
+) -> ComparisonResult<(f64, f64, Provenance<'a>)> {
     if t.status != "completed"
         || u.status != "completed"
         || t.validation == "failed"
@@ -388,8 +454,8 @@ fn pair_values(t: &Trial, u: &Trial, metric: &str) -> ComparisonResult<(f64, f64
         return Err("output mismatch or missing validation".into());
     }
     match (
-        select_metric(t, metric, None, None, None),
-        select_metric(u, metric, None, None, None),
+        observed_metric(t, metric, None, None, None),
+        observed_metric(u, metric, None, None, None),
     ) {
         (Some((x, xu)), Some((y, yu))) if xu == yu => Ok((x, y, xu)),
         _ => Err("missing or incompatible objective metric".into()),
@@ -410,9 +476,9 @@ fn compare_size(a: &Run, b: &Run, size: u64) -> ComparisonResult<ComparisonPoint
         .iter()
         .map(|(t, u)| pair_values(t, u, &a.scenario.objective))
         .collect::<ComparisonResult<_>>()?;
-    let unit = values.first().map(|v| v.2.as_str()).unwrap_or("");
-    if values.iter().any(|v| v.2 != unit) {
-        return Err("objective units varied across launches".into());
+    let provenance = values.first().map(|v| v.2).unwrap_or(("", "", ""));
+    if values.iter().any(|v| v.2 != provenance) {
+        return Err("objective units, scope or collector varied across launches".into());
     }
     let digests: BTreeSet<_> = pairs
         .iter()
@@ -427,7 +493,7 @@ fn compare_size(a: &Run, b: &Run, size: u64) -> ComparisonResult<ComparisonPoint
     Ok(ComparisonPoint {
         size,
         pairs: av.len(),
-        unit: unit.into(),
+        unit: provenance.0.into(),
         status: verdict(estimate.map(|v| v.1), a.scenario.practical_change_percent).into(),
         baseline_mean: (!av.is_empty()).then(|| statistics::mean(&av)),
         candidate_mean: (!bv.is_empty()).then(|| statistics::mean(&bv)),

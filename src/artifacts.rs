@@ -74,8 +74,16 @@ pub struct Metric {
     pub scope: String,
     pub operation: Option<String>,
     pub trigger: Option<String>,
+    #[serde(serialize_with = "serialize_metric_value")]
     pub value: f64,
     pub collector: String,
+}
+fn serialize_metric_value<S: serde::Serializer>(
+    value: &f64,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    // SQL treats the two signed zeros as equal; content seals use the same convention.
+    serializer.serialize_f64(if *value == 0.0 { 0.0 } else { *value })
 }
 impl Metric {
     pub fn process(name: &str, unit: &str, value: f64, scope: &str) -> Self {

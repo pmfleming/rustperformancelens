@@ -1,0 +1,72 @@
+schema_version = 1
+project_name = "rust-performance-lens-self-review"
+project_root = ".."
+output_dir = "target/self-review/runs"
+
+[scenarios.probe_write]
+command = ["target/self-review/before/self-measure", "emit"]
+sizes = [1000, 10000, 100000]
+launches = 7
+warmups = 1
+validation = "stdout"
+require_probes = true
+hypothesis = "Buffering JSONL and avoiding per-event serialization buffers reduces probe write overhead with identical events and results."
+[scenarios.probe_write.variants.fixed]
+command = ["target/self-review/after/self-measure", "emit"]
+
+[scenarios.disabled_probe]
+command = ["target/self-review/before/self-measure", "disabled"]
+sizes = [1000, 10000]
+launches = 7
+warmups = 1
+validation = "stdout"
+collect_probes = false
+hypothesis = "Skipping event construction and hashing when disabled removes observer-disabled probe work."
+[scenarios.disabled_probe.variants.fixed]
+command = ["target/self-review/after/self-measure", "disabled"]
+
+[scenarios.constant_bootstrap]
+command = ["target/self-review/before/self-measure", "constant"]
+sizes = [1, 10, 100]
+launches = 7
+warmups = 1
+validation = "stdout"
+collect_probes = false
+hypothesis = "Constant launch samples have an exact degenerate bootstrap distribution and need no resampling."
+[scenarios.constant_bootstrap.variants.fixed]
+command = ["target/self-review/after/self-measure", "constant"]
+
+[scenarios.variable_bootstrap]
+command = ["target/self-review/before/self-measure", "variable"]
+sizes = [1, 10, 100]
+launches = 7
+warmups = 1
+validation = "stdout"
+collect_probes = false
+hypothesis = "The nonconstant control retains paired resampling and a correct interval."
+[scenarios.variable_bootstrap.variants.fixed]
+command = ["target/self-review/after/self-measure", "variable"]
+
+[scenarios.json_read]
+command = ["target/self-review/before/self-measure", "read_json", "target/self-review/input.json"]
+fixtures = ["target/self-review/input.json"]
+sizes = [1, 10, 100]
+launches = 7
+warmups = 1
+validation = "stdout"
+collect_probes = false
+hypothesis = "Buffering JSON artifact reads avoids byte-at-a-time file I/O without changing decoded values."
+[scenarios.json_read.variants.fixed]
+command = ["target/self-review/after/self-measure", "read_json", "target/self-review/input.json"]
+
+[scenarios.checkpoint_store]
+command = ["target/self-review/before/self-measure", "checkpoint", "target/self-review/run-input.json"]
+fixtures = ["target/self-review/run-input.json"]
+sizes = [10, 50, 200]
+launches = 7
+warmups = 1
+validation = "stdout"
+require_probes = true
+hypothesis = "Appending immutable trials in Turso transactions avoids rewriting and syncing the entire run at every checkpoint."
+[scenarios.checkpoint_store.variants.fixed]
+command = ["target/self-review/after/self-measure", "checkpoint", "target/self-review/run-input.json"]

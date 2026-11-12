@@ -78,6 +78,13 @@ enum Commands {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Export a content-validated Turso run as portable JSON.
+    Export {
+        #[arg(long)]
+        run: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Import backend output as unverified diagnostics; never as a fresh native run.
     Ingest {
         #[arg(value_parser=["criterion","coverage","folded"])]
@@ -221,6 +228,12 @@ pub fn execute(cli: Cli) -> Result<i32> {
             let value = imports::ingest(&kind, &input)?;
             evidence::write_json(&output, &value)?;
             println!("{} (imported_unverified)", output.display());
+            Ok(0)
+        }
+        Commands::Export { run, output } => {
+            ensure!(!output.exists(), "export output exists");
+            evidence::write_json(&output, &evidence::read_run(&run)?)?;
+            println!("{}", output.display());
             Ok(0)
         }
     }

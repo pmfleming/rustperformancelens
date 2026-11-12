@@ -115,3 +115,74 @@ fn malformed_streams_and_invalid_completion_contracts_fail_closed() -> Result<()
     }
     Ok(())
 }
+#[test]
+fn overlapping_intervals_suppress_exclusive_totals_across_processes() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    stream(
+        d.path(),
+        &[
+            header(),
+            start("root", None, 0),
+            end("root", 100),
+            finish(3),
+        ],
+    )?;
+    let mut h = header();
+    h["process_id"] = 43.into();
+    let events = [
+        h,
+        start("root", None, 0),
+        start("a", Some("root"), 10),
+        start("b", Some("root"), 20),
+        end("a", 50),
+        end("b", 60),
+        end("root", 100),
+        finish(7),
+    ];
+    let mut f = fs::File::create(d.path().join("43.jsonl"))?;
+    for e in events {
+        writeln!(f, "{e}")?;
+    }
+    let p = probe::collect(d.path(), 42, "done", 1.0);
+    assert!(p.complete, "{:?}", p.issues);
+    assert_eq!(p.phases.iter().filter(|p| p.operation == "root").count(), 2);
+    assert!(
+        !p.metrics
+            .iter()
+            .any(|m| m.name == "phase.exclusive_ms" && m.operation.as_deref() == Some("root"))
+    );
+    assert_eq!(
+        p.metrics
+            .iter()
+            .filter(|m| m.name == "phase.inclusive_ms" && m.operation.as_deref() == Some("root"))
+            .count(),
+        2
+    );
+    Ok(())
+}
+#[test]
+fn tracked_identity_limit_allows_repeats_but_rejects_new_keys() -> Result<()> {
+    use std::io::BufWriter;
+    let d = tempfile::tempdir()?;
+    for new_key in [false, true] {
+        let mut f = BufWriter::new(fs::File::create(d.path().join("42.jsonl"))?);
+        writeln!(f, "{}", header())?;
+        let mut e = compute("v1", b"result");
+        for i in 0..100_000 {
+            e["key"] = format!("k{i}").into();
+            writeln!(f, "{e}")?;
+        }
+        e["key"] = if new_key { "new" } else { "k0" }.into();
+        writeln!(f, "{e}\n{}", finish(100_002))?;
+        f.flush()?;
+        let p = probe::collect(d.path(), 42, "done", 1.0);
+        assert_eq!(p.complete, !new_key, "{:?}", p.issues);
+        if !new_key {
+            assert_eq!(p.computations[0].eligible_repeats, 1);
+            assert_eq!(p.computations[0].distinct_keys, 100_000);
+        } else {
+            assert!(p.issues.iter().any(|i| i.contains("key tracking limit")));
+        }
+    }
+    Ok(())
+}

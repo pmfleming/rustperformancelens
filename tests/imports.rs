@@ -68,4 +68,9 @@ fn paired_bootstrap_does_not_force_a_verdict_without_independent_launches() {
     let (effect, [lo, hi]) = statistics::paired_interval(&[100.0; 5], &[50.0; 5]).unwrap();
     assert_eq!(effect, -50.0);
     assert_eq!([lo, hi], [-50.0, -50.0]);
+    let huge = statistics::paired_interval(&[1e308; 5], &[5e307; 5]).unwrap();
+    assert_eq!(huge, (-50.0, [-50.0, -50.0]));
+    assert_eq!(statistics::median(&[1e308; 5]), 1e308);
+    assert_eq!(statistics::mean(&[1e308; 5]), 1e308);
+    assert!(statistics::mean(&[f64::NAN]).is_nan());
 }

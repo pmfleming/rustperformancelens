@@ -2,8 +2,8 @@
 
 `rplens` measures reproducible workloads, connects CPU/memory/I/O demand to
 semantic work and triggers, and compares a targeted intervention with its baseline.
-It is a Rust CLI and an opt-in probe library. Reports are versioned JSON plus
-standalone HTML; all raw launch output is retained.
+It is a Rust CLI and an opt-in probe library. Runs are stored in embedded Turso databases with standalone HTML reports. JSON
+is used for explicit exports and backend exchange; raw launch output is retained.
 
 The first implementation covers the integrated plan's measurement and investigation
 loop. Detailed allocation/syscall stack collectors, runtime-specific adapters,
@@ -12,7 +12,7 @@ later work. `doctor` reports that boundary explicitly.
 
 ## Build and try it
 
-Requires Rust 1.88+ and Cargo. Linux is the primary measurement platform.
+Requires Rust 1.95+ and Cargo. Linux is the primary measurement platform.
 On this NixOS workspace:
 
 ```sh
@@ -127,7 +127,9 @@ validators should perform their checks before reporting a probe completion diges
 
 ## Instrument an operation
 
-Depend on this crate and use `rust_performance_lens::probe::Probe`. The probe does
+Depend on this crate with `default-features = false` and use
+`rust_performance_lens::probe::Probe`. The default `cli` feature adds Turso and the
+command-line application; probe-only consumers do not build those dependencies. The probe does
 nothing unless the runner opts in through its environment. A small complete example
 is in `examples/instrumented.rs`:
 
@@ -172,6 +174,11 @@ max = 1.0
 per_work_unit = true
 ```
 
+Enabled probes buffer JSONL writes; `finish` flushes and syncs the stream before
+returning. Disabled event helpers skip string construction, result hashing, and
+event clock reads. An abrupt exit can lose buffered events; missing completion is
+still incomplete evidence.
+
 The SDK's `compute` event records a declared key/dependency version and result digest.
 Repeat observations are **reuse candidates**, not proof of unnecessary work. Call
 `invalidate(operation, key)` when a dependency epoch ends. Conflicting outputs for an
@@ -204,12 +211,15 @@ An experiment requires a predeclared scenario `hypothesis`. Optional
 `mechanism_expectation` uses the same fields as one budget to predict a candidate
 bound. Its verdict is reported independently of the primary objective.
 
-The comparator checks project/scenario, contract, fixtures, output equivalence,
+The comparator checks metric units, scope and collector across runs and launches,
+and project/scenario, contract, fixtures, output equivalence,
 build configuration, machine/toolchain identity, modes, and complete launch pairs.
 Source revisions and executable hashes may change between baseline and candidate;
 each must remain stable during its own run. At least three independent launch pairs
 are needed for an interval. Effects are ratios of means; paired launch-level
-bootstrap resampling produces a 95% interval with a fixed analysis seed. These are
+bootstrap resampling produces a 95% interval with a fixed analysis seed. Constant
+samples use their exact point-mass distribution; other samples retain resampling.
+Means, medians, and resampling sums avoid overflow from large finite observations. These are
 not request percentiles or a guarantee against measurement bias. Plan repetition
 and practical thresholds before confirmation. Warmups are archived but excluded.
 
@@ -248,9 +258,14 @@ sampling event/loss. Imports are marked `imported_unverified`, not fresh executi
 
 ## Evidence integrity and limits
 
-Every invocation writes a new run directory. `run.json` and its digest sidecar are
-updated between launches; unfinished runs stay incomplete. Final raw stdout, stderr,
-and probe files are individually content-bound and checked when an archive is read.
+Every invocation writes a new run directory containing `run.db`, an embedded Turso
+archive. Each checkpoint atomically appends new immutable trials and their typed
+metric, phase, and computation rows, then updates the run metadata and content
+seal. Previously committed checkpoints survive failed transactions; unfinished
+runs stay incomplete. Readers verify the run seal, per-trial seals, and hashes of
+raw stdout, stderr, probes, and build artifacts. The database and its WAL belong
+together while a writer is active; close the writer before copying an archive.
+There is no reader or migration path for previous JSON run stores.
 Changing or deleting raw evidence invalidates it. Reports can be regenerated.
 Digest binding detects changes; it is not an authenticity signature.
 
@@ -263,11 +278,13 @@ not a hermetic build proof. All commands execute trusted project code.
 
 Linux/Unix process measurements use `wait4`: process-launch-to-reap wall time,
 CPU including waited children, lifetime maximum RSS, block I/O operation counts,
-and page faults. RSS is not a concurrent process-tree peak; I/O operations are not
+and page faults. RSS can include the inherited pre-exec footprint and is neither
+application-only allocation usage nor a concurrent process-tree peak; I/O operations are not
 physical bytes. Unsupported observations remain absent. Selected host load,
 CPU policy/frequency, memory, and pressure observations are archived before/after
 launches; no universal environment-stability certificate is inferred. Keep the host
 quiet, select representative cache conditions, and inspect controls for small wins.
+Linux preserves resource usage across exec; see the [getrusage documentation](https://man7.org/linux/man-pages/man2/getrusage.2.html).
 
 Timeouts and CLI SIGINT/SIGTERM terminate the launched Unix process group and retain
 partial evidence. Commands that deliberately detach into new sessions are outside
@@ -312,3 +329,47 @@ The coverage producer runs the full test suite. Syntax/architecture findings are
 advisory; inspect each artifact's confidence and unsupported-input fields. A
 repository without a Git commit has an incomplete input fingerprint even when
 its syntax rows and dynamic coverage measurements complete successfully.
+
+## Turso archives and exports
+
+Run commands accept either a run directory or its `run.db` file. Native trials and
+warmups are distinguished by `trials.kind` (0 and 1). The `metrics`, `phases`, and
+`computations` tables reference trial ordinals and can be queried directly. Small
+configuration/control structures remain JSON metadata columns inside Turso; full
+run snapshots are not rewritten as JSON files.
+
+`run.db` uses an application ID and schema version. Unknown or corrupt databases
+are rejected. Content seals detect accidental changes; they are not signatures.
+Completed trial records are immutable after checkpointing. The writer stops after
+a failed checkpoint rather than guessing whether it can continue.
+
+`rplens export --run runs/RUN --output run-export.json` creates a portable JSON
+snapshot. Comparison and CPU-profile JSON files are diagnostic exports; HTML can
+be regenerated from the database. An exported JSON snapshot is not a run store.
+
+Example SQL (unsigned dimensions/timestamps are stored as exact decimal
+text so values above the signed 64-bit limit are preserved):
+
+```sql
+SELECT t.size, m.name, m.value, m.unit, m.scope, m.collector
+FROM trials AS t JOIN metrics AS m
+  ON m.kind = t.kind AND m.trial = t.ordinal
+WHERE t.kind = 0 AND m.name = 'cpu_ms';
+```
+
+## Self-measurement
+
+`examples/self_measure.rs` and `examples/self-measure.toml` exercise probe writes,
+disabled compute probes, bootstrap analysis, JSON interchange reads, and archive
+checkpointing. Preserve a baseline executable at
+`target/self-review/before/self-measure`, rebuild the candidate at
+`target/self-review/after/self-measure`, and use `experiment SCENARIO --candidate
+fixed` with that config. Prepare `target/self-review/input.json` as a JSON array
+of integers 0 through 4095 and `target/self-review/run-input.json` using `export`
+from a completed run before measuring the JSON/checkpoint scenarios.
+
+Each experiment uses seven randomized launch pairs per size plus one warmup per
+variant. Raw observations and comparisons stay under `target/self-review/runs`.
+The checkpoint fixture is labeled `benchmark_fixture`; it is storage test data,
+not fresh workload evidence. These workloads measure specific lens paths, not a
+universal speedup or a production application improvement.

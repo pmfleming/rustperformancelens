@@ -4,6 +4,7 @@ use crate::{
     artifacts::{Analysis, Run, SCHEMA_VERSION, Trial},
     config::{Config, Validation},
     evidence, probe, process,
+    store::Store,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -17,9 +18,11 @@ struct Session<'a> {
     pub dir: PathBuf,
     pub run: Run,
     config: &'a Config,
+    store: Store,
 }
 fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: &str) -> Result<Session<'a>> {
     let scenario = config.scenario(id)?;
+    scenario.validate(id)?;
     let variant_config = scenario.variant(variant)?;
     fs::create_dir_all(&config.output_dir)?;
     let prefix = format!(
@@ -92,8 +95,14 @@ fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: &str) -> Resul
         status: "running".into(),
         analysis: Analysis::default(),
     };
-    evidence::publish(&run, &dir)?;
-    Ok(Session { dir, run, config })
+    let mut store = Store::create(&dir)?;
+    store.checkpoint(&run)?;
+    Ok(Session {
+        dir,
+        run,
+        config,
+        store,
+    })
 }
 impl Session<'_> {
     fn command(&self, size: u64) -> Vec<String> {
@@ -161,7 +170,7 @@ impl Session<'_> {
         } else {
             self.run.trials.push(t);
         }
-        evidence::publish(&self.run, &self.dir)?;
+        self.store.checkpoint(&self.run)?;
         Ok(())
     }
     pub fn finish(mut self) -> Result<PathBuf> {
@@ -218,7 +227,7 @@ impl Session<'_> {
         }
         .into();
         self.run.analysis = analysis::analyze(&self.run);
-        evidence::publish(&self.run, &self.dir)?;
+        self.store.checkpoint(&self.run)?;
         crate::report::write_run(&self.run, &self.dir.join("report.html"))?;
         Ok(self.dir)
     }
@@ -421,6 +430,6 @@ pub fn profile(config: &Config, id: &str, variant: &str) -> Result<PathBuf> {
     s.run.status = "diagnostic_only".into();
     s.run.source_after = Some(after);
     s.run.issues.push("CPU profile is separate from native timing; coverage and lost-sample totals require inspection of raw perf output".into());
-    evidence::publish(&s.run, &s.dir)?;
+    s.store.checkpoint(&s.run)?;
     Ok(s.dir)
 }

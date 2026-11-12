@@ -7,7 +7,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     path::Path,
     process::Command,
 };
@@ -42,37 +42,20 @@ pub fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    serde_json::from_reader(
+    serde_json::from_reader(BufReader::new(
         fs::File::open(path).with_context(|| format!("read {}", path.display()))?,
-    )
+    ))
     .with_context(|| format!("invalid artifact {}", path.display()))
 }
-pub fn publish(run: &Run, dir: &Path) -> Result<()> {
-    let path = dir.join("run.json");
-    write_json(&path, run)?;
-    write_json(
-        &dir.join("run.sha256.json"),
-        &serde_json::json!({"schema_version":1,"sha256":hash_file(&path)?}),
-    )?;
-    Ok(())
-}
+#[cfg(feature = "cli")]
 pub fn read_run(path: &Path) -> Result<Run> {
-    let file = if path.is_dir() {
-        path.join("run.json")
-    } else {
-        path.to_owned()
-    };
-    let side: serde_json::Value = read_json(&file.with_file_name("run.sha256.json"))?;
-    ensure!(
-        side["schema_version"] == 1 && side["sha256"].as_str() == Some(&hash_file(&file)?),
-        "run content digest does not match"
-    );
-    let run: Run = read_json(&file)?;
-    ensure!(
-        run.schema_version == SCHEMA_VERSION,
-        "unsupported run schema"
-    );
+    let run = crate::store::Store::read(path)?;
     validate_run(&run)?;
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().context("run parent")?
+    };
     for (relative, digest) in &run.raw_artifacts {
         let p = Path::new(relative);
         ensure!(
@@ -82,12 +65,13 @@ pub fn read_run(path: &Path) -> Result<Run> {
             "invalid raw artifact path"
         );
         ensure!(
-            hash_file(&file.parent().context("run parent")?.join(p))? == *digest,
+            hash_file(&dir.join(p))? == *digest,
             "raw artifact changed: {relative}"
         );
     }
     Ok(run)
 }
+#[cfg(feature = "cli")]
 pub(crate) fn raw_artifacts(dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
     let mut artifacts = std::collections::BTreeMap::new();
     for entry in WalkDir::new(dir).follow_links(false) {
@@ -98,13 +82,8 @@ pub(crate) fn raw_artifacts(dir: &Path) -> Result<std::collections::BTreeMap<Str
         );
         if entry.file_type().is_file() {
             let relative = entry.path().strip_prefix(dir)?.to_string_lossy();
-            if ![
-                "run.json",
-                "run.sha256.json",
-                "report.html",
-                "cpu-profile.html",
-            ]
-            .contains(&relative.as_ref())
+            if !relative.starts_with("run.db")
+                && !["report.html", "cpu-profile.html"].contains(&relative.as_ref())
             {
                 artifacts.insert(relative.into_owned(), hash_file(entry.path())?);
             }
@@ -113,6 +92,10 @@ pub(crate) fn raw_artifacts(dir: &Path) -> Result<std::collections::BTreeMap<Str
     Ok(artifacts)
 }
 pub fn validate_run(run: &Run) -> Result<()> {
+    ensure!(
+        run.schema_version == SCHEMA_VERSION,
+        "unsupported run schema"
+    );
     ensure!(
         run.scenario.sizes.len() <= 1000 && run.trials.len() <= 1_000_000,
         "oversized run"

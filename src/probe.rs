@@ -1,4 +1,4 @@
-//! Opt-in JSONL probe protocol. No environment variable means no output or timing.
+//! Opt-in JSONL probes. Disabled SDK calls skip event construction and hashing.
 //! A process must call `finish`; an unfinished/lost stream is incomplete evidence.
 use crate::{
     artifacts::{Computation, Metric, Phase},
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Instant,
@@ -62,7 +62,7 @@ pub enum Event {
     },
 }
 struct Writer {
-    file: File,
+    file: BufWriter<File>,
     count: u64,
     failed: bool,
     finished: bool,
@@ -79,7 +79,7 @@ impl Probe {
             let p = PathBuf::from(dir).join(format!("{}.jsonl", std::process::id()));
             let file = File::create_new(p)?;
             Some(Mutex::new(Writer {
-                file,
+                file: BufWriter::new(file),
                 count: 0,
                 failed: false,
                 finished: false,
@@ -91,7 +91,7 @@ impl Probe {
             writer,
             start: Instant::now(),
         };
-        probe.emit(Event::Header {
+        probe.emit_with(|| Event::Header {
             schema_version: 1,
             process_id: std::process::id(),
             clock: "process_monotonic_ns".into(),
@@ -107,14 +107,21 @@ impl Probe {
             .lock()
             .map_err(|_| anyhow::anyhow!("probe writer poisoned"))?;
         ensure!(!w.finished, "event after probe finish");
-        let mut bytes = serde_json::to_vec(&event)?;
-        bytes.push(b'\n');
-        if let Err(e) = w.file.write_all(&bytes) {
+        let written = serde_json::to_writer(&mut w.file, &event)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| Ok(w.file.write_all(b"\n")?));
+        if let Err(e) = written {
             w.failed = true;
-            return Err(e.into());
+            return Err(e);
         }
         w.count += 1;
         Ok(())
+    }
+    fn emit_with(&self, event: impl FnOnce() -> Event) -> Result<()> {
+        if self.writer.is_none() {
+            return Ok(());
+        }
+        self.emit(event())
     }
     pub fn start(
         &self,
@@ -123,7 +130,7 @@ impl Probe {
         operation: &str,
         trigger: Option<&str>,
     ) -> Result<()> {
-        self.emit(Event::Start {
+        self.emit_with(|| Event::Start {
             id: id.into(),
             parent: parent.map(str::to_owned),
             operation: operation.into(),
@@ -132,7 +139,7 @@ impl Probe {
         })
     }
     pub fn end(&self, id: &str) -> Result<()> {
-        self.emit(Event::End {
+        self.emit_with(|| Event::End {
             id: id.into(),
             at_ns: self.now_ns(),
         })
@@ -145,7 +152,7 @@ impl Probe {
         operation: Option<&str>,
         trigger: Option<&str>,
     ) -> Result<()> {
-        self.emit(Event::Counter {
+        self.emit_with(|| Event::Counter {
             metric: metric.into(),
             unit: unit.into(),
             value,
@@ -162,7 +169,7 @@ impl Probe {
         reuse_eligible: bool,
         trigger: Option<&str>,
     ) -> Result<()> {
-        self.emit(Event::Compute {
+        self.emit_with(|| Event::Compute {
             operation: operation.into(),
             trigger: trigger.map(str::to_owned),
             key: key.into(),
@@ -172,7 +179,7 @@ impl Probe {
         })
     }
     pub fn invalidate(&self, operation: &str, key: Option<&str>) -> Result<()> {
-        self.emit(Event::Invalidate {
+        self.emit_with(|| Event::Invalidate {
             operation: operation.into(),
             key: key.map(str::to_owned),
         })
@@ -195,7 +202,8 @@ impl Probe {
         };
         serde_json::to_writer(&mut w.file, &event)?;
         w.file.write_all(b"\n")?;
-        w.file.sync_all()?;
+        w.file.flush()?;
+        w.file.get_ref().sync_all()?;
         w.finished = true;
         Ok(())
     }
@@ -334,12 +342,12 @@ impl<'a> Decoder<'a> {
                     .max(self.index - previous.index),
             );
         } else {
+            ensure!(
+                self.seen.len() < 100_000,
+                "key tracking limit exceeded; collection is incomplete"
+            );
             row.distinct_keys += 1;
         }
-        ensure!(
-            self.seen.len() < 100_000,
-            "key tracking limit exceeded; collection is incomplete"
-        );
         self.seen.insert(
             identity,
             Seen {
@@ -476,6 +484,7 @@ pub fn collect(dir: &Path, root_pid: u32, endpoint: &str, units: f64) -> ProbeDa
         data.issues
             .push("missing complete root process probe stream".into());
     }
+    data.metrics.extend(phase_metrics(&data.phases));
     data.complete = data.issues.is_empty();
     data
 }
@@ -488,7 +497,14 @@ fn parse(path: &Path, root_pid: u32, endpoint: &str, units: f64) -> Result<(u32,
         .lines()
         .enumerate()
         .map(|(i, line)| {
-            serde_json::from_str(&line?).with_context(|| format!("event line {}", i + 1))
+            let mut event: Event =
+                serde_json::from_str(&line?).with_context(|| format!("event line {}", i + 1))?;
+            match &mut event {
+                Event::Compute { result_digest, .. } => result_digest.make_ascii_lowercase(),
+                Event::Finish { output_digest, .. } => output_digest.make_ascii_lowercase(),
+                _ => {}
+            }
+            Ok(event)
         })
         .collect::<Result<_>>()?;
     ensure!(
@@ -575,14 +591,17 @@ fn partition_phases(data: &mut ProbeData) -> Result<()> {
     for (phase, exclusive) in data.phases.iter_mut().zip(partitions) {
         phase.exclusive_ns = exclusive;
     }
-    let unpartitioned: HashSet<_> = data
-        .phases
+    Ok(())
+}
+fn phase_metrics(phases: &[Phase]) -> Vec<Metric> {
+    let unpartitioned: HashSet<_> = phases
         .iter()
         .filter(|p| p.exclusive_ns.is_none())
         .map(|p| (&p.operation, &p.trigger))
         .collect();
-    for p in &data.phases {
-        data.metrics.push(phase_metric(
+    let mut metrics = Vec::with_capacity(phases.len() * 2);
+    for p in phases {
+        metrics.push(phase_metric(
             p,
             "phase.inclusive_ms",
             p.end_ns - p.start_ns,
@@ -592,7 +611,7 @@ fn partition_phases(data: &mut ProbeData) -> Result<()> {
             .exclusive_ns
             .filter(|_| !unpartitioned.contains(&(&p.operation, &p.trigger)))
         {
-            data.metrics.push(phase_metric(
+            metrics.push(phase_metric(
                 p,
                 "phase.exclusive_ms",
                 n,
@@ -600,7 +619,7 @@ fn partition_phases(data: &mut ProbeData) -> Result<()> {
             ));
         }
     }
-    Ok(())
+    metrics
 }
 fn phase_metric(p: &Phase, name: &str, ns: u64, scope: &str) -> Metric {
     Metric {

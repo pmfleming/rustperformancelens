@@ -23,8 +23,8 @@ pub fn execute(
     stderr: &Path,
     timeout: Duration,
 ) -> Result<Outcome> {
-    anyhow::ensure!(!argv.is_empty(), "empty process command");
-    anyhow::ensure!(!interrupted(), "measurement interrupted");
+    ensure!(!argv.is_empty(), "empty process command");
+    ensure!(!interrupted(), "measurement interrupted");
     let mut c = Command::new(&argv[0]);
     c.args(&argv[1..])
         .current_dir(cwd)
@@ -113,6 +113,7 @@ pub fn interrupted() -> bool {
     }
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn build(
     config: &crate::config::Config,
     target: &crate::config::CargoTarget,
@@ -298,7 +299,7 @@ fn resource_metrics(wall_ms: f64, u: &libc::rusage) -> Vec<Metric> {
             "peak_rss_bytes",
             "bytes",
             rss,
-            "wait4_lifetime_max_rss_not_concurrent_tree_peak",
+            "wait4_lifetime_max_rss_includes_pre_exec_not_concurrent_tree_peak",
         ),
         (
             "block_input_ops",

@@ -166,7 +166,7 @@ fn archives_bind_summaries_and_raw_streams() -> Result<()> {
     for kind in ["summary", "stdout", "probe"] {
         let (dir, r) = p.run("default")?;
         let path = match kind {
-            "summary" => dir.join("run.json"),
+            "summary" => dir.join("run.db"),
             "stdout" => r.trials[0].stdout.clone().into(),
             _ => r.trials[0].probe_files[0].clone().into(),
         };
@@ -200,15 +200,63 @@ fn comparisons_check_identity_output_pairing_and_mechanism() -> Result<()> {
             .any(|m| m.metric == "config.loads" && m.candidate_median < m.baseline_median)
     );
     assert_eq!(analysis::compare(&a, &a)?.status, "no_material_change");
+    let mut rounded_sizes = a.clone();
+    rounded_sizes.scenario.sizes = vec![1 << 63, (1 << 63) + 1];
+    for (i, t) in rounded_sizes.trials.iter_mut().enumerate() {
+        t.size = rounded_sizes.scenario.sizes[i / 3];
+        t.work_units = t.size as f64;
+    }
+    assert!(
+        analysis::analyze(&rounded_sizes)
+            .scaling
+            .iter()
+            .flat_map(|s| &s.adjacent)
+            .all(|s| s.observed_exponent.is_none())
+    );
     for change in [
         |r: &mut Run| r.fixture_digest = "other".into(),
         |r: &mut Run| r.trials[0].output_digest = Some("f".repeat(64)),
         |r: &mut Run| r.environment.rustflags = Some("different".into()),
         |r: &mut Run| r.trials[1].launch = r.trials[0].launch,
+        |r: &mut Run| {
+            for t in &mut r.trials {
+                for m in t.metrics.iter_mut().filter(|m| m.name == "wall_ms") {
+                    m.scope = "different_endpoint".into();
+                }
+            }
+        },
+        |r: &mut Run| {
+            for t in &mut r.trials {
+                for m in t.metrics.iter_mut().filter(|m| m.name == "wall_ms") {
+                    m.collector = "coverage_counts".into();
+                }
+            }
+        },
     ] {
         let mut mismatch = b.clone();
         change(&mut mismatch);
         assert_eq!(analysis::compare(&a, &mismatch)?.status, "incomparable");
+    }
+    for change in [
+        |r: &mut Run| {
+            r.trials.pop();
+        },
+        |r: &mut Run| r.trials[0].launch = r.scenario.launches,
+        |r: &mut Run| r.trials[0].size = 999,
+        |r: &mut Run| r.trials[0].status = "failed".into(),
+        |r: &mut Run| r.trials[0].work_units *= 2.0,
+        |r: &mut Run| {
+            r.scenario
+                .budgets
+                .push(toml::from_str("metric='wall_ms'\nunit='ms'\nmax=0").unwrap());
+        },
+    ] {
+        let mut invalid = a.clone();
+        change(&mut invalid);
+        assert!(
+            !analysis::gate(&invalid),
+            "incomplete evidence passed the gate"
+        );
     }
     Ok(())
 }
@@ -477,5 +525,80 @@ printf 'simulated capture' > "$output"
             );
         }
     }
+    Ok(())
+}
+#[test]
+fn turso_checkpoints_are_incremental_queryable_and_sealed() -> Result<()> {
+    use futures_lite::future::block_on;
+    use rust_performance_lens::store::Store;
+    let p = Project::new("frequency", None)?;
+    let (dir, run) = p.run("default")?;
+    assert!(dir.join("run.db").is_file());
+    assert!(!dir.join("run.json").exists());
+    let read = evidence::read_run(&dir.join("run.db"))?;
+    assert_eq!(serde_json::to_value(&run)?, serde_json::to_value(&read)?);
+    let archive = p.root.path().join("checkpoint");
+    fs::create_dir(&archive)?;
+    let mut store = Store::create(&archive)?;
+    let mut partial = run.clone();
+    partial.status = "running".into();
+    partial.trials.clear();
+    partial.raw_artifacts.clear();
+    partial.analysis = Default::default();
+    store.checkpoint(&partial)?;
+    for t in &run.trials {
+        let mut t = t.clone();
+        t.phases[0].start_ns = 0;
+        t.phases[0].end_ns = u64::MAX;
+        t.phases[0].exclusive_ns = Some(u64::MAX);
+        t.metrics[0].value = -0.0;
+        partial.trials.push(t);
+        store.checkpoint(&partial)?;
+    }
+    store.checkpoint(&partial)?;
+    let mut invalid = partial.clone();
+    let mut invalid_trial = invalid.trials[0].clone();
+    invalid_trial.metrics[0].value = f64::NAN;
+    invalid.trials.push(invalid_trial);
+    assert!(store.checkpoint(&invalid).is_err());
+    assert!(store.checkpoint(&partial).is_err());
+    drop(store);
+    let recovered = evidence::read_run(&archive)?;
+    assert_eq!(recovered.trials.len(), run.trials.len());
+    assert_eq!(recovered.trials[0].phases[0].end_ns, u64::MAX);
+    assert!(!analysis::gate(&recovered));
+    block_on(async {
+        let db =
+            turso::Builder::new_local(archive.join("run.db").to_str().context("archive path")?)
+                .with_io(turso::IoBackend::Syscall)
+                .build()
+                .await?;
+        let conn = db.connect()?;
+        let row = conn
+            .query("SELECT COUNT(*) FROM metrics WHERE name='config.loads'", ())
+            .await?
+            .next()
+            .await?
+            .context("metric count")?;
+        assert_eq!(row.get::<i64>(0)?, run.trials.len() as i64);
+        conn.execute(
+            "UPDATE metrics SET value=value+1 WHERE name='config.loads'",
+            (),
+        )
+        .await?;
+        anyhow::Ok(())
+    })?;
+    assert!(evidence::read_run(&archive).is_err());
+    p.write_config()?;
+    success(p.cli(&[
+        "export",
+        "--run",
+        dir.to_str().context("run path")?,
+        "--output",
+        "run-export.json",
+    ])?)?;
+    let exported: Run = evidence::read_json(&p.root.path().join("run-export.json"))?;
+    assert_eq!(serde_json::to_value(&run)?, serde_json::to_value(exported)?);
+    assert!(evidence::read_run(&p.root.path().join("run-export.json")).is_err());
     Ok(())
 }

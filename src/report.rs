@@ -54,7 +54,7 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
         escape(&run.scenario.work_unit),
         escape(&run.scenario.cache_state)
     );
-    body.push_str("<div class=\"card\"><strong>Interpretation:</strong> native process timing includes any enabled semantic probe overhead. Process CPU, process-lifetime RSS, and I/O operation counts have different scopes. Profile sample shares and coverage counts are separate diagnostics. A candidate is not a confirmed optimization.</div>");
+    body.push_str("<div class=\"card\"><strong>Interpretation:</strong> native process timing includes any enabled semantic probe overhead. Process CPU, process-lifetime RSS, and I/O operation counts have different scopes. RSS can include the inherited pre-exec footprint; it does not isolate application allocations or a concurrent process-tree peak. Profile sample shares and coverage counts are separate diagnostics. A candidate is not a confirmed optimization.</div>");
     for issue in &run.issues {
         let _ = write!(body, "<p class=\"card warning\">{}</p>", escape(issue));
     }

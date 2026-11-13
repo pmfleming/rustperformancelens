@@ -49,6 +49,11 @@ required-features = ["cli"]
 [profile.release]
 debug = "line-tables-only"
 
+# Runs hash the measured executable before and after collection. Unoptimised SHA-256
+# over large debug binaries dominated test wall time.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

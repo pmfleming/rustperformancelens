@@ -1,4 +1,9 @@
-use crate::{analysis, config::Config, evidence, imports, report, runner};
+use crate::{
+    analysis,
+    artifacts::{Mode, ProfileStatus, RunStatus, Verdict},
+    config::Config,
+    evidence, imports, report, runner,
+};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use std::{collections::BTreeMap, fs, path::PathBuf};
@@ -65,6 +70,7 @@ enum Commands {
         run: PathBuf,
     },
     /// Fail on missing evidence, budget violations, or a regression comparison.
+    /// Requires declared budgets or a --baseline: nothing to enforce is not a pass.
     Check {
         #[arg(long)]
         run: PathBuf,
@@ -127,7 +133,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
             println!("{}", serde_json::to_string_pretty(&c.scenarios)?);
             Ok(0)
         }
-        Commands::Measure(args) => run(&cli.config, args, "native"),
+        Commands::Measure(args) => run(&cli.config, args, Mode::Native),
         Commands::Count {
             run: args,
             collector,
@@ -136,7 +142,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 collector == "probe",
                 "coverage counting is not qualified for automatic loop attribution; use `ingest coverage --input LLVM_EXPORT --output artifact.json` for explicit region diagnostics"
             );
-            run(&cli.config, args, "probe")
+            run(&cli.config, args, Mode::Probe)
         }
         Commands::Profile {
             scenario,
@@ -145,10 +151,9 @@ pub fn execute(cli: Cli) -> Result<i32> {
         } => {
             ensure!(collector == "cpu", "only the CPU profiler is implemented");
             let c = Config::load(&cli.config)?;
-            let dir = runner::profile(&c, &scenario, &variant)?;
-            let artifact: serde_json::Value = evidence::read_json(&dir.join("cpu-profile.json"))?;
+            let (dir, status) = runner::profile(&c, &scenario, &variant)?;
             println!("{}", dir.display());
-            Ok(if artifact["status"] == "completed" {
+            Ok(if status == ProfileStatus::Completed {
                 0
             } else {
                 2
@@ -168,7 +173,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 report::write_comparison(&c, &path.with_extension("html"))?;
             }
             println!("{}", serde_json::to_string_pretty(&c)?);
-            Ok(comparison_exit(&c.status))
+            Ok(comparison_exit(c.status))
         }
         Commands::Experiment {
             scenario,
@@ -185,7 +190,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 b.join("comparison.html").display(),
                 c.status
             );
-            Ok(comparison_exit(&c.status))
+            Ok(comparison_exit(c.status))
         }
         Commands::Ledger { run } => {
             let r = evidence::read_run(&run)?;
@@ -194,6 +199,11 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
         Commands::Check { run, baseline } => {
             let mut r = evidence::read_run(&run)?;
+            ensure!(
+                !r.scenario.budgets.is_empty() || baseline.is_some(),
+                "nothing to enforce: scenario {} declares no budgets and no --baseline was given; an undeclared budget is not a pass",
+                r.scenario_id
+            );
             r.analysis = analysis::analyze(&r);
             println!("{}", serde_json::to_string_pretty(&r.analysis.budgets)?);
             let mut code = if analysis::gate(&r) { 0 } else { 2 };
@@ -201,7 +211,7 @@ pub fn execute(cli: Cli) -> Result<i32> {
                 let b = evidence::read_run(&baseline)?;
                 let c = analysis::compare(&b, &r)?;
                 println!("comparison: {}", c.status);
-                code = code.max(comparison_exit(&c.status));
+                code = code.max(comparison_exit(c.status));
             }
             Ok(code)
         }
@@ -238,14 +248,14 @@ pub fn execute(cli: Cli) -> Result<i32> {
         }
     }
 }
-fn comparison_exit(status: &str) -> i32 {
+fn comparison_exit(status: Verdict) -> i32 {
     match status {
-        "improved" | "no_material_change" => 0,
-        "inconclusive" => 3,
-        _ => 2,
+        Verdict::Improved | Verdict::NoMaterialChange => 0,
+        Verdict::Inconclusive => 3,
+        Verdict::Regressed | Verdict::Incomparable => 2,
     }
 }
-fn run(path: &std::path::Path, args: RunArgs, mode: &str) -> Result<i32> {
+fn run(path: &std::path::Path, args: RunArgs, mode: Mode) -> Result<i32> {
     let mut c = Config::load(path)?;
     let ids: Vec<_> = if args.scenario == "all" {
         c.scenarios.keys().cloned().collect()
@@ -279,7 +289,7 @@ fn run(path: &std::path::Path, args: RunArgs, mode: &str) -> Result<i32> {
             Ok(dir) => {
                 let run = evidence::read_run(&dir)?;
                 println!("{}", dir.display());
-                if run.status != "completed" {
+                if run.status != RunStatus::Completed {
                     code = 2;
                 }
             }

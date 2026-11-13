@@ -1,8 +1,114 @@
-use crate::config::{Budget, Scenario};
+use crate::config::{Budget, Direction, Scenario};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Closed status vocabularies. Each serializes to the same snake_case string the
+/// archive format has always stored, so content seals are unchanged.
+macro_rules! labels {
+    ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $text:literal),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$vmeta])* #[serde(rename = $text)] $variant),+
+        }
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $text),+
+                }
+            }
+        }
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+labels!(RunStatus {
+    Running = "running",
+    Completed = "completed",
+    Partial = "partial",
+    DiagnosticOnly = "diagnostic_only",
+    BenchmarkFixture = "benchmark_fixture",
+});
+labels!(Mode {
+    Native = "native",
+    Probe = "probe",
+    DiagnosticCpu = "diagnostic_cpu",
+});
+labels!(
+    #[derive(Default)]
+    TrialStatus {
+        Completed = "completed",
+        #[default]
+        Failed = "failed",
+        TimedOut = "timed_out",
+        Interrupted = "interrupted",
+        Invalid = "invalid",
+    }
+);
+labels!(
+    #[derive(Default)]
+    ValidationStatus {
+        #[default]
+        NotConfigured = "not_configured",
+        Observed = "observed",
+        Passed = "passed",
+        Failed = "failed",
+    }
+);
+labels!(ProfileStatus {
+    Completed = "completed",
+    Failed = "failed",
+    TimedOut = "timed_out",
+    Interrupted = "interrupted",
+    Invalid = "invalid",
+    Partial = "partial",
+    Unsupported = "unsupported",
+});
+impl From<TrialStatus> for ProfileStatus {
+    fn from(status: TrialStatus) -> Self {
+        match status {
+            TrialStatus::Completed => Self::Completed,
+            TrialStatus::Failed => Self::Failed,
+            TrialStatus::TimedOut => Self::TimedOut,
+            TrialStatus::Interrupted => Self::Interrupted,
+            TrialStatus::Invalid => Self::Invalid,
+        }
+    }
+}
+labels!(BudgetStatus {
+    WithinBudget = "within_budget",
+    Excess = "excess",
+    Incomplete = "incomplete",
+});
+labels!(FindingKind {
+    BudgetExcess = "budget_excess",
+    ReuseConflict = "reuse_conflict",
+    ReuseCandidate = "reuse_candidate",
+    ScalingCandidate = "scaling_candidate",
+});
+labels!(Severity {
+    Violation = "violation",
+    Warning = "warning",
+    Hypothesis = "hypothesis",
+});
+labels!(Verdict {
+    Improved = "improved",
+    Regressed = "regressed",
+    NoMaterialChange = "no_material_change",
+    Inconclusive = "inconclusive",
+    Incomparable = "incomparable",
+});
+labels!(MechanismVerdict {
+    NotDeclared = "not_declared",
+    Incomplete = "incomplete",
+    ObservedAsPredicted = "observed_as_predicted",
+    NotObservedAsPredicted = "not_observed_as_predicted",
+});
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
@@ -13,7 +119,7 @@ pub struct Run {
     pub project: String,
     pub scenario_id: String,
     pub variant: String,
-    pub mode: String,
+    pub mode: Mode,
     pub scenario: Scenario,
     pub contract_digest: String,
     pub fixture_digest: String,
@@ -23,11 +129,12 @@ pub struct Run {
     pub builds: BTreeMap<String, String>,
     pub raw_artifacts: BTreeMap<String, String>,
     pub effective_env: BTreeMap<String, String>,
+    /// The executable is relative to the project root when it lies inside it.
     pub command: Vec<String>,
     pub trials: Vec<Trial>,
     pub warmups: Vec<Trial>,
     pub issues: Vec<String>,
-    pub status: String,
+    pub status: RunStatus,
     pub analysis: Analysis,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -51,10 +158,11 @@ pub struct Trial {
     pub launch: usize,
     pub size: u64,
     pub work_units: f64,
-    pub status: String,
+    pub status: TrialStatus,
     pub exit_code: Option<i32>,
     pub output_digest: Option<String>,
-    pub validation: String,
+    pub validation: ValidationStatus,
+    /// Raw evidence paths are relative to the run directory.
     pub stdout: String,
     pub stderr: String,
     pub probe_files: Vec<String>,
@@ -135,7 +243,7 @@ pub struct Analysis {
 pub struct BudgetVerdict {
     pub budget: Budget,
     pub size: u64,
-    pub status: String,
+    pub status: BudgetStatus,
     pub observed_min: Option<f64>,
     pub observed_max: Option<f64>,
     pub observed_trials: usize,
@@ -145,8 +253,8 @@ pub struct BudgetVerdict {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Finding {
-    pub kind: String,
-    pub severity: String,
+    pub kind: FindingKind,
+    pub severity: Severity,
     pub operation: Option<String>,
     pub message: String,
     pub next_experiment: String,
@@ -203,15 +311,20 @@ pub struct Comparison {
     pub schema_version: u32,
     pub baseline: String,
     pub candidate: String,
-    pub status: String,
+    pub status: Verdict,
     pub issues: Vec<String>,
     pub metric: String,
+    pub operation: Option<String>,
+    pub trigger: Option<String>,
+    pub direction: Direction,
     pub practical_change_percent: f64,
     pub points: Vec<ComparisonPoint>,
     pub mechanism_changes: Vec<MechanismChange>,
     pub pairing: String,
+    /// The interval procedure; its coverage is nominal, not guaranteed.
+    pub interval_method: String,
     pub hypothesis: String,
-    pub mechanism_verdict: String,
+    pub mechanism_verdict: MechanismVerdict,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,7 +332,7 @@ pub struct ComparisonPoint {
     pub size: u64,
     pub pairs: usize,
     pub unit: String,
-    pub status: String,
+    pub status: Verdict,
     pub baseline_mean: Option<f64>,
     pub candidate_mean: Option<f64>,
     pub change_percent: Option<f64>,

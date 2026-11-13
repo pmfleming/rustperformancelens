@@ -74,3 +74,20 @@ fn paired_bootstrap_does_not_force_a_verdict_without_independent_launches() {
     assert_eq!(statistics::mean(&[1e308; 5]), 1e308);
     assert!(statistics::mean(&[f64::NAN]).is_nan());
 }
+#[test]
+fn resampled_intervals_need_enough_pairs_and_seeds_are_mixed() {
+    let a = [100.0, 101.0, 102.0, 100.0, 101.0, 102.0];
+    let b = a.map(|v| v * 0.5);
+    assert!(statistics::paired_interval(&a[..5], &b[..5]).is_none());
+    let (effect, [lo, hi]) = statistics::paired_interval(&a, &b).unwrap();
+    assert!((effect + 50.0).abs() < 1e-9 && lo <= effect && effect <= hi);
+    // Neighbouring small seeds must not start with long runs of identical choices.
+    for seed in 0..64 {
+        let mut random = statistics::Random::new(seed);
+        let choices: Vec<_> = (0..16).map(|_| random.next_bool()).collect();
+        assert!(
+            choices.contains(&true) && choices.contains(&false),
+            "{seed}"
+        );
+    }
+}

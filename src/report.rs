@@ -22,6 +22,16 @@ fn page(title: &str, body: &str) -> String {
         env!("CARGO_PKG_VERSION")
     )
 }
+/// Shortest round-trip decimal; unknown values are shown explicitly, never as zero.
+fn number(value: Option<f64>) -> String {
+    value.map_or_else(|| "unknown".into(), |v| v.to_string())
+}
+fn rounded(value: Option<f64>) -> String {
+    number(value.map(|v| (v * 1000.0).round() / 1000.0))
+}
+fn interval(value: Option<[f64; 2]>) -> String {
+    value.map_or_else(|| "unknown".into(), |[lo, hi]| format!("[{lo}, {hi}]"))
+}
 fn row<const N: usize>(cells: [&dyn Display; N]) -> String {
     let mut s = "<tr>".to_owned();
     for cell in cells {
@@ -48,8 +58,8 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
         escape(&run.project),
         escape(&run.scenario_id),
         escape(&run.variant),
-        escape(&run.status),
-        escape(&run.mode),
+        run.status,
+        run.mode,
         escape(&run.scenario.endpoint),
         escape(&run.scenario.work_unit),
         escape(&run.scenario.cache_state)
@@ -83,7 +93,7 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
                         ""
                     }
                 ),
-                &format!("{:?} … {:?}", v.observed_min, v.observed_max),
+                &format!("{} … {}", number(v.observed_min), number(v.observed_max)),
                 &format!("{}/{} trials", v.observed_trials, v.expected_trials),
                 &v.status,
             ])
@@ -97,9 +107,9 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
         let _ = write!(
             body,
             "<article class=\"card {}\"><small>{} · {}</small><h3>{}</h3><p>{}</p><p><strong>Next experiment:</strong> {}</p><small>Trials: {}</small></article>",
-            escape(&f.severity),
-            escape(&f.severity),
-            escape(&f.kind),
+            f.severity,
+            f.severity,
+            f.kind,
             escape(f.operation.as_deref().unwrap_or("scenario")),
             escape(&f.message),
             escape(&f.next_experiment),
@@ -139,12 +149,11 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
         for step in &scale.adjacent {
             let _ = write!(
                 body,
-                "<small>{} → {}: demand ratio {:?}; observed exponent {:?}</small><br>",
+                "<small>{} → {}: demand ratio {}; observed exponent {}</small><br>",
                 step.from,
                 step.to,
-                step.demand_ratio.map(|n| (n * 1000.0).round() / 1000.0),
-                step.observed_exponent
-                    .map(|n| (n * 1000.0).round() / 1000.0)
+                rounded(step.demand_ratio),
+                rounded(step.observed_exponent)
             );
         }
         body.push_str("</article>");
@@ -164,7 +173,7 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
             ])
         }),
     ));
-    body.push_str("<h2>Provenance and replay</h2><p>Raw stdout, stderr, and probe streams are retained in each trial directory alongside this report. The source fingerprint covers Rust/Cargo inputs plus explicitly declared inputs; declare generated assets and fixtures explicitly. Archived evidence is content-bound, not authenticated.</p>");
+    body.push_str("<h2>Provenance and replay</h2><p>Raw stdout, stderr, and probe streams are retained in each trial directory alongside this report; their recorded paths are relative to the run directory, and the executable is relative to the project root when it lies inside it. The source fingerprint covers Rust/Cargo inputs plus explicitly declared inputs; declare generated assets and fixtures explicitly. Archived evidence is content-bound, not authenticated.</p>");
     let _ = write!(
         body,
         "<pre>{}</pre>",
@@ -214,27 +223,31 @@ fn scaling_chart(points: &[ScalingPoint], unit: &str) -> String {
 }
 pub fn write_comparison(c: &Comparison, path: &Path) -> Result<()> {
     let mut body = format!(
-        "<h1>Performance comparison</h1><p><strong>{}</strong> · Metric: {} · Practical threshold: {}%</p><p>Baseline: {}<br>Candidate: {}</p><p class=\"muted\">Pairing: {}. Intervals are paired launch-level bootstrap estimates at 95% confidence. Historical launch pairing does not establish randomized control.</p>",
-        escape(&c.status),
+        "<h1>Performance comparison</h1><p><strong>{}</strong> · Metric: {} / {} / {} ({} is better) · Practical threshold: {}%</p><p>Baseline: {}<br>Candidate: {}</p><p class=\"muted\">Pairing: {}. Intervals are paired launch-level percentile bootstrap estimates at a <em>nominal</em> 95% level; actual coverage is lower for few launch pairs. Method: {}. Historical launch pairing does not establish randomized control.</p>",
+        c.status,
         escape(&c.metric),
+        escape(c.operation.as_deref().unwrap_or("all operations")),
+        escape(c.trigger.as_deref().unwrap_or("all triggers")),
+        c.direction.as_str(),
         c.practical_change_percent,
         escape(&c.baseline),
         escape(&c.candidate),
-        escape(&c.pairing)
+        escape(&c.pairing),
+        escape(&c.interval_method)
     );
     for issue in &c.issues {
         let _ = write!(body, "<p class=\"card warning\">{}</p>", escape(issue));
     }
     body.push_str(&table(
-        "Size|Pairs|Baseline mean|Candidate mean|Change %|95% interval %|Verdict",
+        "Size|Pairs|Baseline mean|Candidate mean|Change %|Nominal 95% interval %|Verdict",
         c.points.iter().map(|p| {
             row([
                 &p.size,
                 &p.pairs,
-                &format!("{:?} {}", p.baseline_mean, p.unit),
-                &format!("{:?} {}", p.candidate_mean, p.unit),
-                &format!("{:?}", p.change_percent),
-                &format!("{:?}", p.interval_percent),
+                &format!("{} {}", number(p.baseline_mean), p.unit),
+                &format!("{} {}", number(p.candidate_mean), p.unit),
+                &number(p.change_percent),
+                &interval(p.interval_percent),
                 &p.status,
             ])
         }),
@@ -249,7 +262,8 @@ pub fn write_comparison(c: &Comparison, path: &Path) -> Result<()> {
         * 1.15;
     let height = c.points.len() * 40 + 50;
     let mut chart = format!(
-        "<svg viewBox=\"0 0 650 {height}\" role=\"img\" aria-label=\"Percent change by workload size with 95 percent confidence intervals; negative is lower demand\"><line class=\"axis\" x1=\"340\" x2=\"340\" y1=\"10\" y2=\"{}\"/>",
+        "<svg viewBox=\"0 0 650 {height}\" role=\"img\" aria-label=\"Percent change by workload size with nominal 95 percent intervals; {} is better\"><line class=\"axis\" x1=\"340\" x2=\"340\" y1=\"10\" y2=\"{}\"/>",
+        c.direction.as_str(),
         height - 25
     );
     for (i, p) in c.points.iter().enumerate() {
@@ -272,15 +286,16 @@ pub fn write_comparison(c: &Comparison, path: &Path) -> Result<()> {
     }
     let _ = write!(
         chart,
-        "<text class=\"label\" x=\"110\" y=\"{}\">Lower demand ← 0% → Higher demand</text></svg>",
-        height - 4
+        "<text class=\"label\" x=\"110\" y=\"{}\">Lower value ← 0% → Higher value ({} is better)</text></svg>",
+        height - 4,
+        c.direction.as_str()
     );
     body.push_str(&chart);
     let _ = write!(
         body,
         "<p><strong>Hypothesis:</strong> {}<br><strong>Mechanism prediction:</strong> {}</p>",
         escape(&c.hypothesis),
-        escape(&c.mechanism_verdict)
+        c.mechanism_verdict
     );
     body.push_str("<h2>Mechanism observations</h2><p>Changes below are descriptive. They do not establish removable work or net latency savings on their own.</p>");
     body.push_str(&table(
@@ -304,7 +319,9 @@ pub fn write_comparison(c: &Comparison, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// File references in `artifact` are relative to the directory holding `path`.
 pub fn write_profile(artifact: &serde_json::Value, path: &Path) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
     let mut body = format!(
         "<h1>CPU profile</h1><p>Status: <strong>{}</strong></p><p>Whole-process diagnostic sample attribution; this is not a native latency measurement. Symbol coverage and lost-sample totals remain unknown unless verified from the retained capture.</p>",
         escape(artifact["status"].as_str().unwrap_or("unknown"))
@@ -317,7 +334,7 @@ pub fn write_profile(artifact: &serde_json::Value, path: &Path) -> Result<()> {
         ("stderr", "Collector diagnostics"),
     ] {
         if let Some(file) = artifact[key].as_str()
-            && let Ok(text) = fs::read_to_string(file)
+            && let Ok(text) = fs::read_to_string(dir.join(file))
         {
             let _ = write!(body, "<h2>{title}</h2><pre>{}</pre>", escape(&text));
         }

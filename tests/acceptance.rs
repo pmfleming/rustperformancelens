@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use rust_performance_lens::{
     analysis,
-    artifacts::Run,
-    config::{Config, Scenario, Validation},
+    artifacts::{
+        BudgetStatus, FindingKind, MechanismVerdict, Mode, Run, RunStatus, Severity, TrialStatus,
+        ValidationStatus, Verdict,
+    },
+    config::{Config, Direction, Scenario, Validation},
     evidence, runner,
 };
 use std::{
@@ -48,7 +51,7 @@ env = {{ FIXTURE_CONTROL = "fixed" }}
         self.config.scenarios.get_mut("work").context("work")
     }
     fn run(&self, variant: &str) -> Result<(PathBuf, Run)> {
-        let dir = runner::measure(&self.config, "work", variant, "native")?;
+        let dir = runner::measure(&self.config, "work", variant, Mode::Native)?;
         let run = evidence::read_run(&dir)?;
         Ok((dir, run))
     }
@@ -74,7 +77,7 @@ fn success(output: Output) -> Result<String> {
     );
     Ok(String::from_utf8(output.stdout)?)
 }
-fn finding(run: &Run, kind: &str) -> bool {
+fn finding(run: &Run, kind: FindingKind) -> bool {
     run.analysis.findings.iter().any(|f| f.kind == kind)
 }
 #[test]
@@ -91,10 +94,13 @@ fn planted_defects_and_controls_cover_cpu_frequency_reuse_memory_and_io() -> Res
         let p = Project::new(mode, Some(budget))?;
         let (_, a) = p.run("default")?;
         let (_, b) = p.run("fixed")?;
-        assert_eq!(a.status, "completed", "{mode}: {:?}", a.issues);
-        assert_eq!(b.status, "completed", "{mode}: {:?}", b.issues);
+        assert_eq!(a.status, RunStatus::Completed, "{mode}: {:?}", a.issues);
+        assert_eq!(b.status, RunStatus::Completed, "{mode}: {:?}", b.issues);
         assert!(
-            a.analysis.budgets.iter().any(|v| v.status == "excess"),
+            a.analysis
+                .budgets
+                .iter()
+                .any(|v| v.status == BudgetStatus::Excess),
             "{mode}"
         );
         assert!(analysis::gate(&b), "{mode}");
@@ -103,8 +109,17 @@ fn planted_defects_and_controls_cover_cpu_frequency_reuse_memory_and_io() -> Res
             assert!(t.probes_complete && u.probes_complete);
         }
         if mode == "redundant" {
-            assert!(finding(&a, "reuse_candidate"));
-            assert!(!finding(&b, "reuse_candidate"));
+            assert!(finding(&a, FindingKind::ReuseCandidate));
+            assert!(!finding(&b, FindingKind::ReuseCandidate));
+            // One finding per operation, not one per launch.
+            let reuse: Vec<_> = a
+                .analysis
+                .findings
+                .iter()
+                .filter(|f| f.kind == FindingKind::ReuseCandidate)
+                .collect();
+            assert_eq!(reuse.len(), 1);
+            assert_eq!(reuse[0].trial_ids.len(), a.trials.len());
         }
         assert!(!a.analysis.ledger.is_empty());
         assert!(!a.analysis.scaling.is_empty());
@@ -117,7 +132,7 @@ fn dependency_changes_and_required_work_are_not_waste() -> Result<()> {
         let p = Project::new(mode, None)?;
         let (_, a) = p.run("default")?;
         let (_, b) = p.run("fixed")?;
-        assert_eq!(a.status, "completed");
+        assert_eq!(a.status, RunStatus::Completed);
         for (t, u) in a.trials.iter().zip(&b.trials) {
             assert_eq!(t.output_digest, u.output_digest);
         }
@@ -126,12 +141,12 @@ fn dependency_changes_and_required_work_are_not_waste() -> Result<()> {
             a.analysis
                 .findings
                 .iter()
-                .all(|f| f.severity != "violation")
+                .all(|f| f.severity != Severity::Violation)
         );
         match mode {
             "invalidation" => assert!(b.trials.iter().all(|t| t.computations[0].calls == 16)),
-            "reuse-control" => assert!(!finding(&a, "reuse_candidate")),
-            _ => assert!(finding(&a, "scaling_candidate")),
+            "reuse-control" => assert!(!finding(&a, FindingKind::ReuseCandidate)),
+            _ => assert!(finding(&a, FindingKind::ScalingCandidate)),
         }
     }
     Ok(())
@@ -143,12 +158,12 @@ fn failed_incomplete_and_changed_inputs_cannot_pass() -> Result<()> {
         p.scenario()?.sizes = vec![1];
         p.scenario()?.timeout_ms = 40;
         let (dir, r) = p.run("default")?;
-        assert_eq!(r.status, "partial");
+        assert_eq!(r.status, RunStatus::Partial);
         assert!(!analysis::gate(&r));
-        assert_eq!(r.analysis.budgets[0].status, "incomplete");
+        assert_eq!(r.analysis.budgets[0].status, BudgetStatus::Incomplete);
         assert!(dir.join("report.html").exists());
         if mode == "timeout" {
-            assert_eq!(r.trials[0].status, "timed_out");
+            assert_eq!(r.trials[0].status, TrialStatus::TimedOut);
         }
         if mode == "mutate-source" {
             assert_ne!(Some(&r.source_before), r.source_after.as_ref());
@@ -156,7 +171,7 @@ fn failed_incomplete_and_changed_inputs_cannot_pass() -> Result<()> {
     }
     let p = Project::new("noop", Some(("missing", "calls", 0.0)))?;
     let (_, r) = p.run("default")?;
-    assert_eq!(r.analysis.budgets[0].status, "incomplete");
+    assert_eq!(r.analysis.budgets[0].status, BudgetStatus::Incomplete);
     assert!(!analysis::gate(&r));
     Ok(())
 }
@@ -167,18 +182,30 @@ fn archives_bind_summaries_and_raw_streams() -> Result<()> {
         let (dir, r) = p.run("default")?;
         let path = match kind {
             "summary" => dir.join("run.db"),
-            "stdout" => r.trials[0].stdout.clone().into(),
-            _ => r.trials[0].probe_files[0].clone().into(),
+            "stdout" => dir.join(&r.trials[0].stdout),
+            _ => dir.join(&r.trials[0].probe_files[0]),
         };
         fs::write(path, "tampered")?;
         assert!(evidence::read_run(&dir).is_err(), "{kind}");
     }
+    // Recorded evidence paths are run-relative, so an archive survives being moved.
+    let (dir, r) = p.run("default")?;
+    let t = &r.trials[0];
+    for path in [&t.stdout, &t.stderr].into_iter().chain(&t.probe_files) {
+        assert!(std::path::Path::new(path).is_relative(), "{path}");
+    }
+    let moved = p.root.path().join("moved-run");
+    fs::rename(&dir, &moved)?;
+    let r = evidence::read_run(&moved)?;
+    assert_eq!(r.status, RunStatus::Completed);
+    let export = serde_json::to_string(&r)?;
+    assert!(!export.contains(dir.to_str().context("run path")?));
     Ok(())
 }
 #[test]
 fn comparisons_check_identity_output_pairing_and_mechanism() -> Result<()> {
     let mut p = Project::new("frequency", None)?;
-    p.scenario()?.launches = 3;
+    p.scenario()?.launches = 6;
     let (_, mut a) = p.run("default")?;
     let (_, mut b) = p.run("fixed")?;
     for run in [&mut a, &mut b] {
@@ -192,18 +219,44 @@ fn comparisons_check_identity_output_pairing_and_mechanism() -> Result<()> {
         }
     }
     let c = analysis::compare(&a, &b)?;
-    assert_eq!(c.status, "improved");
-    assert!(c.points.iter().all(|p| p.pairs == 3));
+    assert_eq!(c.status, Verdict::Improved);
+    assert!(c.points.iter().all(|p| p.pairs == 6));
+    assert!(c.interval_method.contains("nominal"));
+    // A higher-is-better objective reads the same lower values as a regression.
+    let (mut higher_a, mut higher_b) = (a.clone(), b.clone());
+    for r in [&mut higher_a, &mut higher_b] {
+        r.scenario.objective_direction = Direction::Higher;
+    }
+    assert_eq!(
+        analysis::compare(&higher_a, &higher_b)?.status,
+        Verdict::Regressed
+    );
+    // The objective can be restricted to one operation's observations.
+    for (operation, expected) in [
+        ("config", Verdict::Improved),
+        ("missing", Verdict::Incomparable),
+    ] {
+        let (mut op_a, mut op_b) = (a.clone(), b.clone());
+        for r in [&mut op_a, &mut op_b] {
+            r.scenario.objective = "config.loads".into();
+            r.scenario.objective_operation = Some(operation.into());
+        }
+        assert_eq!(
+            analysis::compare(&op_a, &op_b)?.status,
+            expected,
+            "{operation}"
+        );
+    }
     assert!(
         c.mechanism_changes
             .iter()
             .any(|m| m.metric == "config.loads" && m.candidate_median < m.baseline_median)
     );
-    assert_eq!(analysis::compare(&a, &a)?.status, "no_material_change");
+    assert_eq!(analysis::compare(&a, &a)?.status, Verdict::NoMaterialChange);
     let mut rounded_sizes = a.clone();
     rounded_sizes.scenario.sizes = vec![1 << 63, (1 << 63) + 1];
     for (i, t) in rounded_sizes.trials.iter_mut().enumerate() {
-        t.size = rounded_sizes.scenario.sizes[i / 3];
+        t.size = rounded_sizes.scenario.sizes[i / 6];
         t.work_units = t.size as f64;
     }
     assert!(
@@ -235,7 +288,10 @@ fn comparisons_check_identity_output_pairing_and_mechanism() -> Result<()> {
     ] {
         let mut mismatch = b.clone();
         change(&mut mismatch);
-        assert_eq!(analysis::compare(&a, &mismatch)?.status, "incomparable");
+        assert_eq!(
+            analysis::compare(&a, &mismatch)?.status,
+            Verdict::Incomparable
+        );
     }
     for change in [
         |r: &mut Run| {
@@ -243,7 +299,7 @@ fn comparisons_check_identity_output_pairing_and_mechanism() -> Result<()> {
         },
         |r: &mut Run| r.trials[0].launch = r.scenario.launches,
         |r: &mut Run| r.trials[0].size = 999,
-        |r: &mut Run| r.trials[0].status = "failed".into(),
+        |r: &mut Run| r.trials[0].status = TrialStatus::Failed,
         |r: &mut Run| r.trials[0].work_units *= 2.0,
         |r: &mut Run| {
             r.scenario
@@ -338,6 +394,16 @@ fn strict_config_rejects_invalid_contracts() -> Result<()> {
         ("timeout_ms = 60000", "timeout_ms = 0"),
         ("work_unit = \"item\"", "work_unit = \"\""),
         ("max = 1.0", "max = -1.0"),
+        // Phase metrics must select an operation or nested phases are summed.
+        (
+            "objective = \"wall_ms\"",
+            "objective = \"phase.inclusive_ms\"",
+        ),
+        ("metric = \"wall_ms\"", "metric = \"phase.inclusive_ms\""),
+        (
+            "objective_direction = \"lower\"",
+            "objective_direction = \"sideways\"",
+        ),
     ] {
         assert!(text.contains(from), "missing mutation target: {from}");
         let file = p.root.path().join("invalid.toml");
@@ -355,10 +421,13 @@ fn randomized_experiments_check_declared_mechanisms() -> Result<()> {
     s.hypothesis = "Hoist unchanged initialization.".into();
     s.mechanism_expectation = Some(s.budgets[0].clone());
     let (_, dir, c) = runner::experiment(&p.config, "work", "default", "fixed", 42)?;
-    assert_eq!(c.status, "improved");
-    assert_eq!(c.mechanism_verdict, "observed_as_predicted");
+    assert_eq!(c.status, Verdict::Improved);
+    assert_eq!(c.mechanism_verdict, MechanismVerdict::ObservedAsPredicted);
     assert!(c.pairing.contains("randomized_blocked"));
-    assert!(dir.join("comparison.html").exists());
+    for page in ["comparison.html", "report.html"] {
+        let html = fs::read_to_string(dir.join(page))?;
+        assert!(!html.contains("Some(") && !html.contains("None"), "{page}");
+    }
     Ok(())
 }
 #[cfg(unix)]
@@ -375,7 +444,7 @@ fn interrupt_preserves_partial_evidence_and_stops_remaining_launches() -> Result
         .spawn()?;
     let started = std::time::Instant::now();
     let pause = || {
-        assert!(started.elapsed().as_secs() < 10);
+        assert!(started.elapsed().as_secs() < 60);
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     while !p.config.output_dir.exists() || fs::read_dir(&p.config.output_dir)?.next().is_none() {
@@ -396,7 +465,7 @@ fn interrupt_preserves_partial_evidence_and_stops_remaining_launches() -> Result
         pause();
     }
     let r = evidence::read_run(&dir)?;
-    assert_eq!(r.status, "partial");
+    assert_eq!(r.status, RunStatus::Partial);
     assert!(r.trials.len() < 10);
     assert!(!analysis::gate(&r));
     Ok(())
@@ -411,9 +480,48 @@ fn disabled_probes_preserve_observer_configuration() -> Result<()> {
     p.write_config()?;
     let dir = success(p.cli(&["measure", "--no-probes", "--sizes", "1", "--launches", "1"])?)?;
     let r = evidence::read_run(std::path::Path::new(dir.trim()))?;
-    assert_eq!(r.status, "completed");
+    assert_eq!(r.status, RunStatus::Completed);
     assert!(!r.trials[0].probes_complete);
     assert!(r.trials[0].probe_files.is_empty());
+    // No budgets and no baseline: check has nothing to enforce and must not pass.
+    assert_eq!(
+        p.cli(&["check", "--run", dir.trim()])?.status.code(),
+        Some(1)
+    );
+    Ok(())
+}
+#[cfg(unix)]
+#[test]
+fn executables_keep_their_invocation_path_and_variant_selection() -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mut p = Project::new("noop", None)?;
+    let bin = p.root.path().join("bin");
+    fs::create_dir(&bin)?;
+    // A multi-call program: its output depends on the name it was invoked through.
+    let script = bin.join("multi.sh");
+    fs::write(&script, "#!/bin/sh\necho \"${0##*/}\"\n")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    for name in ["tool-default", "tool-fast"] {
+        symlink(&script, bin.join(name))?;
+    }
+    let s = p.scenario()?;
+    s.command = vec!["bin/tool-{variant}".into()];
+    s.sizes = vec![1];
+    s.endpoint = "command_exit".into();
+    s.validation = Validation::Stdout;
+    s.require_probes = false;
+    s.variants.insert("fast".into(), Default::default());
+    for variant in ["default", "fast"] {
+        let (_, r) = p.run(variant)?;
+        assert_eq!(r.status, RunStatus::Completed, "{:?}", r.issues);
+        assert_eq!(r.command[0], format!("bin/tool-{variant}"));
+        assert_eq!(
+            r.trials[0].output_digest,
+            Some(evidence::hash(format!("tool-{variant}\n").as_bytes()))
+        );
+    }
+    p.scenario()?.command = vec!["bin/tool-{size}".into()];
+    assert!(p.run("default").is_err());
     Ok(())
 }
 #[test]
@@ -449,9 +557,12 @@ fn cargo_targets_use_the_declared_environment_and_preserve_build_evidence() -> R
             "{target}\npackage='tiny'\nprofile='dev'\nfeatures=['test-feature']\nno_default_features=true"
         ))?);
         let (dir, r) = p.run("default")?;
-        assert_eq!(r.status, "completed", "{:?}", r.issues);
-        assert_eq!(r.trials[0].validation, "passed");
-        assert!(std::path::Path::new(&r.command[0]).starts_with(p.root.path().join("target")));
+        assert_eq!(r.status, RunStatus::Completed, "{:?}", r.issues);
+        assert_eq!(r.trials[0].validation, ValidationStatus::Passed);
+        assert!(
+            fs::canonicalize(p.config.project_root.join(&r.command[0]))?
+                .starts_with(fs::canonicalize(p.root.path().join("target"))?)
+        );
         assert!(dir.join("build.jsonl").exists());
         assert!(r.builds.contains_key("cargo_build_settings"));
     }
@@ -516,7 +627,7 @@ printf 'simulated capture' > "$output"
         let r = evidence::read_run(&dir)?;
         let artifact: serde_json::Value = evidence::read_json(&dir.join("cpu-profile.json"))?;
         assert_eq!(artifact["status"], status);
-        assert_eq!(r.status, "diagnostic_only");
+        assert_eq!(r.status, RunStatus::DiagnosticOnly);
         assert!(!analysis::gate(&r));
         assert!(r.raw_artifacts.contains_key("cpu-profile.json"));
         if status == "completed" {
@@ -541,7 +652,7 @@ fn turso_checkpoints_are_incremental_queryable_and_sealed() -> Result<()> {
     fs::create_dir(&archive)?;
     let mut store = Store::create(&archive)?;
     let mut partial = run.clone();
-    partial.status = "running".into();
+    partial.status = RunStatus::Running;
     partial.trials.clear();
     partial.raw_artifacts.clear();
     partial.analysis = Default::default();

@@ -45,7 +45,7 @@ fn main() -> Result<()> {
             run.warmups.clear();
             run.raw_artifacts.clear();
             run.analysis = Default::default();
-            run.status = "benchmark_fixture".into();
+            run.status = rust_performance_lens::artifacts::RunStatus::BenchmarkFixture;
             let probes = std::path::PathBuf::from(
                 std::env::var_os("RPLENS_PROBE_DIR").context("trial directory")?,
             );

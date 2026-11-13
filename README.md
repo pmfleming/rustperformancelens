@@ -79,6 +79,7 @@ endpoint = "command_exit"
 validation = "stdout"
 collect_probes = false
 objective = "wall_ms"
+objective_direction = "lower"
 practical_change_percent = 5.0
 hypothesis = "Reuse a prepared lookup table while preserving parsed output."
 
@@ -91,10 +92,16 @@ unit = "ms"
 max = 1000.0
 ```
 
-`{size}` and `{variant}` are the only command substitutions. The executable itself
-must exist before a command run. `RPLENS_SIZE` and `RPLENS_VARIANT` also identify the
+`{size}` and `{variant}` are the only command substitutions. `{variant}` may also
+select the executable (`target/{variant}/my-app`); `{size}` may not, so pass sizes as
+arguments. The executable must exist before a command run. It is executed through
+the path as written, without resolving symlinks, so multi-call binaries, toolchain
+proxies and virtualenv interpreters behave as they do in a shell; its content hash
+covers the symlink target. The archived executable path is relative to
+`project_root` when it lies inside it. `RPLENS_SIZE` and `RPLENS_VARIANT` also identify the
 selected workload. A fixed `work_units = N` overrides the default work count of
 `size` (use this for idle/no-op workloads with a declared observation unit).
+`launches` defaults to 7.
 
 Alternatively, let the runner build one Cargo target and discover its executable
 from Cargo's compiler-artifact JSON. Builds receive the same scenario/variant
@@ -111,11 +118,13 @@ package = "my-app"
 bin = "my-app"
 profile = "release"
 features = ["my-feature"]
+timeout_ms = 600000
 ```
 
 A Cargo target declares exactly one `bin` or `example`. Builds use `--locked`, so
-prepare the measured project's lockfile first. Builds occur outside measured trials.
-Profile/features are part of comparison compatibility. `args` can also be overridden
+prepare the measured project's lockfile first. Builds occur outside measured trials
+and are stopped after `timeout_ms` (default 600000). Profile/features are part of
+comparison compatibility; the build timeout is not. `args` can also be overridden
 in a variant. Explicit `env` entries are retained for replay; reserve `RPLENS_*` for
 the runner. Variants can change commands, arguments, or configuration through `env`.
 
@@ -174,6 +183,9 @@ max = 1.0
 per_work_unit = true
 ```
 
+A `phase.*` budget, mechanism expectation, or objective must name an operation;
+otherwise every matching interval, including nested ones, would be summed.
+
 Enabled probes buffer JSONL writes; `finish` flushes and syncs the stream before
 returning. Disabled event helpers skip string construction, result hashing, and
 event clock reads. An abrupt exit can lose buffered events; missing completion is
@@ -211,17 +223,29 @@ An experiment requires a predeclared scenario `hypothesis`. Optional
 `mechanism_expectation` uses the same fields as one budget to predict a candidate
 bound. Its verdict is reported independently of the primary objective.
 
+The primary objective is `objective` (default `wall_ms`), optionally restricted with
+`objective_operation` and `objective_trigger` to one operation's observations.
+`objective_direction` is `lower` (default) or `higher`; "improved" always means
+movement in the declared direction beyond `practical_change_percent`.
+
 The comparator checks metric units, scope and collector across runs and launches,
 and project/scenario, contract, fixtures, output equivalence,
 build configuration, machine/toolchain identity, modes, and complete launch pairs.
+The contract is every scenario field except variant/execution details (description,
+command, args, env, variants, launches, warmups, timeouts, fixture paths); a new
+scenario field joins the contract unless it is explicitly classified otherwise.
 Source revisions and executable hashes may change between baseline and candidate;
-each must remain stable during its own run. At least three independent launch pairs
-are needed for an interval. Effects are ratios of means; paired launch-level
-bootstrap resampling produces a 95% interval with a fixed analysis seed. Constant
-samples use their exact point-mass distribution; other samples retain resampling.
-Means, medians, and resampling sums avoid overflow from large finite observations. These are
+each must remain stable during its own run. Effects are ratios of means. Samples that
+are identical within each arm (deterministic counters) use their exact point-mass
+interval from three pairs. Varying samples need at least six pairs; paired
+launch-level percentile bootstrap resampling with a fixed analysis seed then
+produces an interval at a **nominal** 95% level. Its real coverage is below 95% for
+few pairs, so prefer more launches for small effects. Means, medians, and resampling
+sums avoid overflow from large finite observations. These are
 not request percentiles or a guarantee against measurement bias. Plan repetition
 and practical thresholds before confirmation. Warmups are archived but excluded.
+Experiment launch order is drawn from a splitmix64-seeded generator, so neighbouring
+seeds give unrelated orders.
 
 `compare` pairs historical launch indices and explicitly labels that weaker design.
 `experiment` supplies randomized blocked collection. Every size retains its own
@@ -295,7 +319,8 @@ qualified as a first-release measurement platform.
 Execution statuses, evidence completeness, budgets, mechanism predictions, and
 comparison outcomes are separate. `measure`/`count` collect report-only evidence:
 budget excess does not turn successful publication into a process failure. Use
-`check` for enforcement. Exit codes are 0 for success, 1 for configuration/runtime
+`check` for enforcement; it requires declared budgets or a `--baseline` and exits 1
+when it has nothing to enforce. Exit codes are 0 for success, 1 for configuration/runtime
 errors, 2 for failed/incomplete evidence or a rejected/regressed comparison, and
 3 for an inconclusive comparison. CLI cancellation may return 130 when observed
 between scenario launches. An undeclared budget is not an inferred performance pass.
@@ -311,6 +336,10 @@ budget you intend to enforce. CPU profiles also provide `cpu-profile.html`, with
 the raw perf source/symbol report when supported by the backend.
 
 ## Quality checks
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, clippy with `-D warnings`, the
+probe-only library build, and `cargo test --all-targets --locked` on every push to
+`main` and every pull request.
 
 `rqlens.toml` measures `src`, `tests`, and `examples` with the local Rust Quality
 Lens checkout. Its output stays under ignored `target/quality-review/current`.
@@ -343,6 +372,8 @@ are rejected. Content seals detect accidental changes; they are not signatures.
 Completed trial records are immutable after checkpointing. The writer stops after
 a failed checkpoint rather than guessing whether it can continue.
 
+Recorded stdout, stderr, probe-stream, and CPU-profile file references are relative
+to the run directory, so a closed archive can be moved or copied intact.
 `rplens export --run runs/RUN --output run-export.json` creates a portable JSON
 snapshot. Comparison and CPU-profile JSON files are diagnostic exports; HTML can
 be regenerated from the database. An exported JSON snapshot is not a run store.

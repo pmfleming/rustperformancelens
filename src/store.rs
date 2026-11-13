@@ -393,9 +393,57 @@ fn json_value(value: Value, field: &str) -> Result<Json> {
         _ => bail!("unsupported stored observation type"),
     })
 }
+/// Run fields outside the trial tables. Destructuring is exhaustive so that a new
+/// `Run` field cannot be silently dropped from the archive.
 fn run_metadata(r: &Run) -> Json {
-    json!({"schema_version":r.schema_version,"generator_version":r.generator_version,"run_id":r.run_id,"created_unix_ms":r.created_unix_ms,"project":r.project,"scenario_id":r.scenario_id,"variant":r.variant,"mode":r.mode,"scenario":r.scenario,"contract_digest":r.contract_digest,"fixture_digest":r.fixture_digest,"source_before":r.source_before,"source_after":r.source_after,"environment":r.environment,"builds":r.builds,"raw_artifacts":r.raw_artifacts,"effective_env":r.effective_env,"command":r.command,"trials":[],"warmups":[],"issues":r.issues,"status":r.status,"analysis":r.analysis})
+    let Run {
+        schema_version,
+        generator_version,
+        run_id,
+        created_unix_ms,
+        project,
+        scenario_id,
+        variant,
+        mode,
+        scenario,
+        contract_digest,
+        fixture_digest,
+        source_before,
+        source_after,
+        environment,
+        builds,
+        raw_artifacts,
+        effective_env,
+        command,
+        trials: _,
+        warmups: _,
+        issues,
+        status,
+        analysis,
+    } = r;
+    json!({"schema_version":schema_version,"generator_version":generator_version,"run_id":run_id,"created_unix_ms":created_unix_ms,"project":project,"scenario_id":scenario_id,"variant":variant,"mode":mode,"scenario":scenario,"contract_digest":contract_digest,"fixture_digest":fixture_digest,"source_before":source_before,"source_after":source_after,"environment":environment,"builds":builds,"raw_artifacts":raw_artifacts,"effective_env":effective_env,"command":command,"trials":[],"warmups":[],"issues":issues,"status":status,"analysis":analysis})
 }
+/// Trial fields outside the indexed columns and observation tables (exhaustive).
 fn trial_metadata(t: &Trial) -> Json {
-    json!({"work_units":t.work_units,"exit_code":t.exit_code,"output_digest":t.output_digest,"validation":t.validation,"stdout":t.stdout,"stderr":t.stderr,"probe_files":t.probe_files,"metrics":[],"phases":[],"computations":[],"issues":t.issues,"probes_complete":t.probes_complete,"controls_before":t.controls_before,"controls_after":t.controls_after})
+    let Trial {
+        id: _,
+        launch: _,
+        size: _,
+        status: _,
+        metrics: _,
+        phases: _,
+        computations: _,
+        work_units,
+        exit_code,
+        output_digest,
+        validation,
+        stdout,
+        stderr,
+        probe_files,
+        issues,
+        probes_complete,
+        controls_before,
+        controls_after,
+    } = t;
+    json!({"work_units":work_units,"exit_code":exit_code,"output_digest":output_digest,"validation":validation,"stdout":stdout,"stderr":stderr,"probe_files":probe_files,"metrics":[],"phases":[],"computations":[],"issues":issues,"probes_complete":probes_complete,"controls_before":controls_before,"controls_after":controls_after})
 }

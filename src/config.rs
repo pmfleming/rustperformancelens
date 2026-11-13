@@ -33,7 +33,10 @@ fn output() -> PathBuf {
     "target/rplens".into()
 }
 fn launches() -> usize {
-    5
+    7
+}
+fn build_timeout() -> u64 {
+    600_000
 }
 fn timeout() -> u64 {
     60_000
@@ -102,6 +105,11 @@ pub struct Scenario {
     pub budgets: Vec<Budget>,
     #[serde(default = "wall")]
     pub objective: String,
+    /// Restrict the objective to one operation's observations. Required for `phase.*`.
+    pub objective_operation: Option<String>,
+    pub objective_trigger: Option<String>,
+    #[serde(default)]
+    pub objective_direction: Direction,
     #[serde(default)]
     pub hypothesis: String,
     pub mechanism_expectation: Option<Budget>,
@@ -118,6 +126,22 @@ pub enum Validation {
     Stdout,
     Probe,
 }
+/// Which way the objective metric must move to count as an improvement.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    #[default]
+    Lower,
+    Higher,
+}
+impl Direction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lower => "lower",
+            Self::Higher => "higher",
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CargoTarget {
@@ -132,6 +156,9 @@ pub struct CargoTarget {
     pub features: Vec<String>,
     #[serde(default)]
     pub no_default_features: bool,
+    /// Build time limit; not part of the comparison contract.
+    #[serde(default = "build_timeout")]
+    pub timeout_ms: u64,
 }
 fn manifest() -> PathBuf {
     "Cargo.toml".into()
@@ -227,6 +254,22 @@ impl Scenario {
             !self.command.first().is_some_and(|x| x.is_empty()),
             "empty executable"
         );
+        let executables = self.command.first().into_iter().chain(
+            self.variants
+                .values()
+                .filter_map(|v| v.command.as_ref()?.first()),
+        );
+        for executable in executables {
+            ensure!(
+                !executable.contains("{size}"),
+                "{id}: the executable path cannot depend on {{size}}; pass the size as an argument"
+            );
+        }
+        ensure!(!self.objective.is_empty(), "{id}: empty objective");
+        ensure!(
+            !self.objective.starts_with("phase.") || self.objective_operation.is_some(),
+            "{id}: a phase.* objective must name objective_operation; nested phases would otherwise be summed"
+        );
         ensure!(
             (1..=1000).contains(&self.launches),
             "{id}: launches must be 1..1000"
@@ -264,6 +307,10 @@ impl Scenario {
                 b.max.is_finite() && b.max >= 0.0 && !b.metric.is_empty() && !b.unit.is_empty(),
                 "invalid budget"
             );
+            ensure!(
+                !b.metric.starts_with("phase.") || b.operation.is_some(),
+                "{id}: a phase.* budget must name an operation; nested phases would otherwise be summed"
+            );
         }
         if let Some(cargo) = &self.cargo {
             ensure!(
@@ -271,6 +318,7 @@ impl Scenario {
                 "declare one cargo bin or example"
             );
             ensure!(!cargo.profile.is_empty(), "empty cargo profile");
+            ensure!(cargo.timeout_ms > 0, "{id}: invalid cargo timeout");
         }
         for (name, v) in &self.variants {
             ensure!(
@@ -297,6 +345,60 @@ impl Scenario {
     }
     pub fn units(&self, size: u64) -> f64 {
         self.work_units.unwrap_or(size as f64)
+    }
+    /// The obligations two runs must share to be comparable. The destructuring is
+    /// exhaustive, so a new field must be classified here before the crate compiles.
+    pub fn contract(&self, id: &str) -> serde_json::Value {
+        let Self {
+            // Variant/execution details: these may legitimately differ between the
+            // baseline and candidate, or are checked separately (fixture digest,
+            // launch pairing).
+            description: _,
+            command: _,
+            args: _,
+            env: _,
+            variants: _,
+            launches: _,
+            warmups: _,
+            timeout_ms: _,
+            fixtures: _,
+            // Contract.
+            cargo,
+            sizes,
+            work_unit,
+            work_units,
+            endpoint,
+            cache_state,
+            state_version,
+            validation,
+            expected_digest,
+            require_probes,
+            collect_probes,
+            budgets,
+            objective,
+            objective_operation,
+            objective_trigger,
+            objective_direction,
+            hypothesis,
+            mechanism_expectation,
+            practical_change_percent,
+            load_model,
+        } = self;
+        let cargo = cargo.as_ref().map(
+            |CargoTarget {
+                 manifest_path,
+                 package,
+                 bin,
+                 example,
+                 profile,
+                 features,
+                 no_default_features,
+                 timeout_ms: _,
+             }| {
+                serde_json::json!({"manifest_path":manifest_path,"package":package,"bin":bin,"example":example,"profile":profile,"features":features,"no_default_features":no_default_features})
+            },
+        );
+        serde_json::json!({"scenario_id":id,"cargo":cargo,"sizes":sizes,"work_unit":work_unit,"work_units":work_units,"endpoint":endpoint,"cache_state":cache_state,"state_version":state_version,"validation":validation,"expected_digest":expected_digest,"require_probes":require_probes,"collect_probes":collect_probes,"budgets":budgets,"objective":objective,"objective_operation":objective_operation,"objective_trigger":objective_trigger,"objective_direction":objective_direction,"hypothesis":hypothesis,"mechanism_expectation":mechanism_expectation,"practical_change_percent":practical_change_percent,"load_model":load_model})
     }
     pub fn variant(&self, name: &str) -> Result<Variant> {
         if name == "default" {

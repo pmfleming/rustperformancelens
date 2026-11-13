@@ -31,7 +31,8 @@ trigger = "row"
 [scenarios.loop]
 args = ["loop"]
 sizes = [128, 512, 2048]
-launches = 5
+# wall_ms varies between launches, so a resampled interval needs at least six pairs.
+launches = 7
 endpoint = "operation_complete"
 validation = "probe"
 require_probes = true

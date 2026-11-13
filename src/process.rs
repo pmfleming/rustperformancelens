@@ -1,5 +1,5 @@
 //! Process execution without shell interpolation; output is streamed to files.
-use crate::artifacts::Metric;
+use crate::artifacts::{Metric, TrialStatus};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     collections::BTreeMap,
@@ -11,7 +11,7 @@ use std::{
 
 pub struct Outcome {
     pub pid: u32,
-    pub status: String,
+    pub status: TrialStatus,
     pub exit_code: Option<i32>,
     pub metrics: Vec<Metric>,
 }
@@ -60,13 +60,12 @@ pub fn execute(
         Ok(Outcome {
             pid: child.id(),
             status: if timed_out {
-                "timed_out"
+                TrialStatus::TimedOut
             } else if status.success() {
-                "completed"
+                TrialStatus::Completed
             } else {
-                "failed"
-            }
-            .into(),
+                TrialStatus::Failed
+            },
             exit_code: status.code(),
             metrics: vec![Metric::process(
                 "wall_ms",
@@ -157,10 +156,10 @@ pub(crate) fn build(
         env,
         &stdout,
         &stderr,
-        Duration::from_secs(600),
+        Duration::from_millis(target.timeout_ms),
     )?;
     ensure!(
-        out.status == "completed",
+        out.status == TrialStatus::Completed,
         "cargo build failed; see {}",
         stderr.display()
     );
@@ -182,19 +181,25 @@ pub(crate) fn build(
     );
     Ok(binaries.remove(0))
 }
+/// Resolve a program to an absolute path without following symlinks. Multi-call
+/// binaries (coreutils, busybox), toolchain proxies and virtualenv interpreters
+/// dispatch on the path they are invoked through, so the link itself is executed;
+/// hashing it still covers the target's content.
 pub fn resolve_executable(program: &str, cwd: &Path, path: Option<&String>) -> Result<PathBuf> {
     let p = Path::new(program);
     if p.components().count() > 1 || p.is_absolute() {
-        return fs::canonicalize(cwd.join(p)).with_context(|| format!("executable {program}"));
+        let candidate: PathBuf = cwd.join(p).components().collect();
+        ensure!(candidate.is_file(), "executable {program} does not exist");
+        return Ok(candidate);
     }
     let search = path
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
     for dir in std::env::split_paths(&search) {
-        let candidate = cwd.join(dir).join(program);
+        let candidate: PathBuf = cwd.join(dir).join(program).components().collect();
         if candidate.is_file() {
-            return Ok(fs::canonicalize(candidate)?);
+            return Ok(candidate);
         }
     }
     bail!("executable {program} is not on PATH")
@@ -234,9 +239,9 @@ fn wait_unix(
         let monitor = scope.spawn(|| {
             while !finished.load(Ordering::Acquire) {
                 let reason = if interrupted() {
-                    Some("interrupted")
+                    Some(TrialStatus::Interrupted)
                 } else if start.elapsed() >= timeout {
-                    Some("timed_out")
+                    Some(TrialStatus::TimedOut)
                 } else {
                     None
                 };
@@ -250,7 +255,7 @@ fn wait_unix(
                         .min(Duration::from_millis(10)),
                 );
             }
-            "completed"
+            TrialStatus::Completed
         });
         let result = wait_child(child);
         let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -264,16 +269,16 @@ fn wait_unix(
     kill_group(pid as libc::pid_t);
     let (status, usage) = result?;
     let code = libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
-    let status = if reason != "completed" {
+    let status = if reason != TrialStatus::Completed {
         reason
     } else if code == Some(0) {
-        "completed"
+        TrialStatus::Completed
     } else {
-        "failed"
+        TrialStatus::Failed
     };
     Ok(Outcome {
         pid,
-        status: status.into(),
+        status,
         exit_code: code,
         metrics: resource_metrics(wall_ms, &usage),
     })

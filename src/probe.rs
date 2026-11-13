@@ -477,7 +477,10 @@ pub fn collect(dir: &Path, root_pid: u32, endpoint: &str, units: f64) -> ProbeDa
                 data.phases.append(&mut p.phases);
                 data.computations.append(&mut p.computations);
             }
-            Err(e) => data.issues.push(format!("{}: {e:#}", path.display())),
+            Err(e) => data.issues.push(format!(
+                "{}: {e:#}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            )),
         }
     }
     if !observed.contains(&root_pid) {

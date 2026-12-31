@@ -1,0 +1,48 @@
+# Measures this repository's resident fixture. Build it first:
+#   cargo build --release --bin rplens-resident-fixture
+#   rplens --config examples/resident.toml resident panel --panel example
+schema_version = 1
+project_name = "resident-example"
+project_root = ".."
+output_dir = "target/rplens"
+history = "target/rplens/example-history.db"
+
+[scenarios.panel]
+command = ["target/release/rplens-resident-fixture"]
+launches = 3
+timeout_ms = 10000
+
+[scenarios.panel.resident]
+target = "fixture"
+iterations = 10
+settle_ms = 500
+idle_window_ms = 3000
+
+[[scenarios.panel.resident.steps]]
+send = "open example"
+metric = "warm_open_ms"
+until = "first_frame"
+
+[[scenarios.panel.resident.steps]]
+send = "close example"
+
+[[scenarios.panel.budgets]]
+metric = "cold_start_ms"
+unit = "ms"
+max = 500.0
+
+[[scenarios.panel.budgets]]
+metric = "warm_open_ms"
+unit = "ms"
+max = 100.0
+percentile = 95
+
+[[scenarios.panel.budgets]]
+metric = "idle_cpu_percent"
+unit = "percent"
+max = 2.0
+
+[[scenarios.panel.budgets]]
+metric = "pss_bytes"
+unit = "bytes"
+max = 314572800.0

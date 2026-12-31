@@ -67,6 +67,13 @@ Paths resolve against `project_root`, relative to the config. Substitutions are
 configure `cargo` with exactly one `bin` or `example`, plus `args`. Cargo builds use
 `--locked` outside measured trials; see [fixtures](examples/fixtures.toml).
 
+## Measure a program that keeps running
+
+`rplens resident SCENARIO --panel TAG` launches a desktop shell or service (or attaches to
+one), waits for its readiness signal, drives it through steps, and enforces budgets on
+cold start, step latency, idle CPU and memory. Runs accumulate in a history store.
+[RESIDENT.md](RESIDENT.md) describes the protocol, the scenario and the history.
+
 ## Check correctness and completion
 
 Output digests check equivalent results, so skipped work cannot masquerade as an
@@ -94,6 +101,11 @@ rplens ledger --run target/rplens/RUN
 phase, instrument an interval and select `phase.inclusive_ms` with an operation.
 Overlapping children prevent an exclusive partition. Process clocks remain separate.
 Keep host load and cache conditions representative; inspect archived host observations.
+
+Commands that run a workload take a machine lock, so two measurements never overlap.
+`measure`, `experiment` and `resident` also wait for a quiet machine and refuse when it
+stays busy; `--allow-busy` measures anyway and records that. See
+[RESIDENT.md](RESIDENT.md#one-measurement-at-a-time-on-a-quiet-machine) for the limits.
 
 ## Check frequency, scaling, and reuse
 
@@ -154,14 +166,15 @@ A mechanism change alone does not establish improvement in the primary objective
 ## Enforce budgets and preserve evidence
 
 Budgets check every measured launch against declared limits. Collection remains
-report-only; enforce limits or reject regressions with:
+report-only, except for `resident`; enforce limits or reject regressions with:
 
 ```sh
 rplens check --run runs/B --baseline runs/A
 ```
 
 Exit codes: `0` pass, `1` configuration/runtime error or nothing to enforce,
-`2` failed/incomplete evidence or regressed/incomparable result, `3` inconclusive.
+`2` failed/incomplete evidence or regressed/incomparable result, `3` inconclusive,
+`4` refused because the machine was locked or busy.
 
 Archive readers verify content seals and raw artifact hashes to detect changed evidence.
 Preserve the entire run directory; close writers before copying. Declare non-Rust

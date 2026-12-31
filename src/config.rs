@@ -18,7 +18,46 @@ pub struct Config {
     pub output_dir: PathBuf,
     #[serde(default)]
     pub fingerprint_inputs: Vec<PathBuf>,
+    /// The history store for resident runs, relative to `project_root`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<PathBuf>,
+    #[serde(default)]
+    pub machine: Machine,
     pub scenarios: BTreeMap<String, Scenario>,
+}
+/// When a measurement may start: alone, and on a quiet machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Machine {
+    pub lock_timeout_ms: u64,
+    pub quiet_timeout_ms: u64,
+    /// Share of the last ten seconds in which some task waited for a CPU.
+    pub max_cpu_pressure_percent: f64,
+    /// One-minute load average per logical CPU.
+    pub max_load_per_cpu: f64,
+    pub allow_battery: bool,
+}
+impl Default for Machine {
+    fn default() -> Self {
+        Self {
+            lock_timeout_ms: 600_000,
+            quiet_timeout_ms: 300_000,
+            max_cpu_pressure_percent: 5.0,
+            max_load_per_cpu: 0.5,
+            allow_battery: false,
+        }
+    }
+}
+impl Machine {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            [self.max_cpu_pressure_percent, self.max_load_per_cpu]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0),
+            "invalid machine limits"
+        );
+        Ok(())
+    }
 }
 fn enabled() -> bool {
     true
@@ -117,6 +156,149 @@ pub struct Scenario {
     pub practical_change_percent: f64,
     #[serde(default)]
     pub load_model: String,
+    /// Present when the target keeps running; `rplens resident` measures it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident: Option<Resident>,
+}
+/// How to drive a target that does not exit. See `driver` for the protocol.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resident {
+    /// What the history calls the target; the executable's file name when absent.
+    pub target: Option<String>,
+    #[serde(default)]
+    pub ready: Readiness,
+    /// Which processes CPU and memory cover. Absent: the whole tree of a launched
+    /// target, and only the named process of an attached one.
+    pub processes: Option<ProcessScope>,
+    /// Sent in order, once per iteration.
+    #[serde(default)]
+    pub steps: Vec<ResidentStep>,
+    /// Iterations run first and kept only as raw evidence.
+    #[serde(default = "one")]
+    pub warmup_iterations: usize,
+    #[serde(default = "iterations")]
+    pub iterations: usize,
+    #[serde(default = "between")]
+    pub between_ms: u64,
+    /// Rest before the steps, and again before the idle window.
+    #[serde(default = "settle")]
+    pub settle_ms: u64,
+    /// Zero disables the idle CPU metric.
+    #[serde(default = "idle_window")]
+    pub idle_window_ms: u64,
+    /// How long a launched target may take to stop before it is killed.
+    #[serde(default = "stop_timeout")]
+    pub stop_timeout_ms: u64,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Readiness {
+    /// `ready` on the driver socket.
+    #[default]
+    Socket,
+    /// The target creates the file named by `RPLENS_READY_FILE`; no steps.
+    File,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessScope {
+    Process,
+    Tree,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentStep {
+    /// Passed to the target verbatim.
+    pub send: String,
+    /// Records the step's duration under this name; absent for untimed steps.
+    pub metric: Option<String>,
+    /// The signal that ends the timing: `done`, or the name of a mark.
+    #[serde(default = "done")]
+    pub until: String,
+}
+fn one() -> usize {
+    1
+}
+fn iterations() -> usize {
+    30
+}
+fn between() -> u64 {
+    100
+}
+fn settle() -> u64 {
+    2_000
+}
+fn idle_window() -> u64 {
+    10_000
+}
+fn stop_timeout() -> u64 {
+    5_000
+}
+fn done() -> String {
+    "done".into()
+}
+impl Resident {
+    fn validate(&self, id: &str) -> Result<()> {
+        ensure!(
+            self.target.as_deref().is_none_or(is_name),
+            "{id}: invalid resident target name"
+        );
+        ensure!(
+            self.steps.is_empty() || self.ready == Readiness::Socket,
+            "{id}: steps need ready = \"socket\""
+        );
+        ensure!(
+            (1..=10_000).contains(&self.iterations) && self.warmup_iterations <= 1000,
+            "{id}: invalid iterations"
+        );
+        ensure!(
+            self.idle_window_ms == 0 || self.idle_window_ms >= 500,
+            "{id}: an idle window below 500 ms cannot resolve idle CPU; use 0 to disable it"
+        );
+        for step in &self.steps {
+            ensure!(
+                !step.send.trim().is_empty() && !step.send.contains(char::is_control),
+                "{id}: a step must send one nonempty line"
+            );
+            ensure!(
+                is_name(&step.until) && (step.metric.is_some() || step.until == "done"),
+                "{id}: `until` names the signal that ends a timed step"
+            );
+            if let Some(metric) = &step.metric {
+                ensure!(
+                    is_name(metric) && metric.ends_with("_ms") && metric != "cold_start_ms",
+                    "{id}: a step metric is a duration of its own and ends in _ms"
+                );
+            }
+        }
+        Ok(())
+    }
+    /// The budgets used when a resident scenario declares none: those the QML shell's
+    /// lens enforces, for whatever this scenario measures.
+    pub fn starting_budgets(&self) -> Vec<Budget> {
+        let budget = |metric: &str, unit: &str, max, percentile| Budget {
+            metric: metric.into(),
+            unit: unit.into(),
+            max,
+            percentile,
+            per_work_unit: false,
+            operation: None,
+            trigger: None,
+        };
+        let mut budgets = vec![budget("pss_bytes", "bytes", 300.0 * 1024.0 * 1024.0, None)];
+        if self.idle_window_ms > 0 {
+            budgets.push(budget("idle_cpu_percent", "percent", 2.0, None));
+        }
+        if self
+            .steps
+            .iter()
+            .any(|s| s.metric.as_deref() == Some("warm_open_ms"))
+        {
+            budgets.push(budget("warm_open_ms", "ms", 100.0, Some(95.0)));
+        }
+        budgets
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +362,9 @@ pub struct Budget {
     pub metric: String,
     pub unit: String,
     pub max: f64,
+    /// Judge this nearest-rank percentile of all observations instead of the largest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentile: Option<f64>,
     #[serde(default)]
     pub per_work_unit: bool,
     pub operation: Option<String>,
@@ -213,6 +398,11 @@ impl Config {
             !config.scenarios.is_empty(),
             "declare at least one scenario"
         );
+        config.machine.validate()?;
+        config.history = config
+            .history
+            .map(|p| absolute_lexical(&config.project_root.join(p)))
+            .transpose()?;
         for (id, scenario) in &config.scenarios {
             scenario.validate(id)?;
         }
@@ -246,10 +436,23 @@ impl Scenario {
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
             "invalid scenario ID {id}"
         );
+        let attach_only =
+            self.resident.is_some() && self.command.is_empty() && self.cargo.is_none();
         ensure!(
-            self.command.is_empty() != self.cargo.is_none(),
+            attach_only || self.command.is_empty() != self.cargo.is_none(),
             "{id}: declare exactly one of command or cargo"
         );
+        if let Some(resident) = &self.resident {
+            resident.validate(id)?;
+            ensure!(
+                self.validation == Validation::None
+                    && self.expected_digest.is_none()
+                    && !self.require_probes
+                    && self.endpoint == "command_exit"
+                    && self.sizes.len() == 1,
+                "{id}: a resident scenario takes one size and no output validation, probes or endpoint"
+            );
+        }
         ensure!(
             !self.command.first().is_some_and(|x| x.is_empty()),
             "empty executable"
@@ -306,6 +509,10 @@ impl Scenario {
             ensure!(
                 b.max.is_finite() && b.max >= 0.0 && !b.metric.is_empty() && !b.unit.is_empty(),
                 "invalid budget"
+            );
+            ensure!(
+                b.percentile.is_none_or(|p| p > 0.0 && p <= 100.0),
+                "{id}: a budget percentile is above 0 and at most 100"
             );
             ensure!(
                 !b.metric.starts_with("phase.") || b.operation.is_some(),
@@ -383,6 +590,7 @@ impl Scenario {
             mechanism_expectation,
             practical_change_percent,
             load_model,
+            resident,
         } = self;
         let cargo = cargo.as_ref().map(
             |CargoTarget {
@@ -398,7 +606,12 @@ impl Scenario {
                 serde_json::json!({"manifest_path":manifest_path,"package":package,"bin":bin,"example":example,"profile":profile,"features":features,"no_default_features":no_default_features})
             },
         );
-        serde_json::json!({"scenario_id":id,"cargo":cargo,"sizes":sizes,"work_unit":work_unit,"work_units":work_units,"endpoint":endpoint,"cache_state":cache_state,"state_version":state_version,"validation":validation,"expected_digest":expected_digest,"require_probes":require_probes,"collect_probes":collect_probes,"budgets":budgets,"objective":objective,"objective_operation":objective_operation,"objective_trigger":objective_trigger,"objective_direction":objective_direction,"hypothesis":hypothesis,"mechanism_expectation":mechanism_expectation,"practical_change_percent":practical_change_percent,"load_model":load_model})
+        let mut contract = serde_json::json!({"scenario_id":id,"cargo":cargo,"sizes":sizes,"work_unit":work_unit,"work_units":work_units,"endpoint":endpoint,"cache_state":cache_state,"state_version":state_version,"validation":validation,"expected_digest":expected_digest,"require_probes":require_probes,"collect_probes":collect_probes,"budgets":budgets,"objective":objective,"objective_operation":objective_operation,"objective_trigger":objective_trigger,"objective_direction":objective_direction,"hypothesis":hypothesis,"mechanism_expectation":mechanism_expectation,"practical_change_percent":practical_change_percent,"load_model":load_model});
+        // Added only when declared, so other contracts keep their digest.
+        if let Some(resident) = resident {
+            contract["resident"] = serde_json::json!(resident);
+        }
+        contract
     }
     pub fn variant(&self, name: &str) -> Result<Variant> {
         if name == "default" {
@@ -410,6 +623,13 @@ impl Scenario {
                 .with_context(|| format!("unknown variant {name}"))
         }
     }
+}
+/// Names of targets, panels, marks and step metrics: short, without spaces.
+pub(crate) fn is_name(text: &str) -> bool {
+    (1..=80).contains(&text.len())
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 fn validate_env(env: &BTreeMap<String, String>) -> Result<()> {
     for k in env.keys() {

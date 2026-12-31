@@ -62,11 +62,19 @@ env = {{ FIXTURE_CONTROL = "fixed" }}
         )?;
         Ok(())
     }
+    /// The CLI with a machine lock and quiet readings of its own.
+    fn lens(&self) -> Result<Command> {
+        let machine = self.root.path().join("machine");
+        fs::create_dir_all(machine.join("proc"))?;
+        fs::write(machine.join("proc/loadavg"), "0.10 0 0 1/2 3\n")?;
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rplens"));
+        c.current_dir(self.root.path())
+            .env("RPLENS_LOCK_FILE", self.root.path().join("machine.lock"))
+            .env("RPLENS_MACHINE_ROOT", machine);
+        Ok(c)
+    }
     fn cli(&self, args: &[&str]) -> Result<Output> {
-        Ok(Command::new(env!("CARGO_BIN_EXE_rplens"))
-            .args(args)
-            .current_dir(self.root.path())
-            .output()?)
+        Ok(self.lens()?.args(args).output()?)
     }
 }
 fn success(output: Output) -> Result<String> {
@@ -436,8 +444,8 @@ fn interrupt_preserves_partial_evidence_and_stops_remaining_launches() -> Result
     let mut p = Project::new("timeout", None)?;
     p.scenario()?.launches = 5;
     p.write_config()?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rplens"))
-        .current_dir(p.root.path())
+    let mut child = p
+        .lens()?
         .args(["measure", "work"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

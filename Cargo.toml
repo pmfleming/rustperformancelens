@@ -23,6 +23,10 @@ required-features = ["cli"]
 name = "rplens-fixture"
 path = "src/bin/fixture.rs"
 
+[[bin]]
+name = "rplens-resident-fixture"
+path = "src/bin/resident_fixture.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"], optional = true }
@@ -41,6 +45,10 @@ tempfile = "3"
 
 [[test]]
 name = "acceptance"
+required-features = ["cli"]
+
+[[test]]
+name = "resident"
 required-features = ["cli"]
 
 [[example]]

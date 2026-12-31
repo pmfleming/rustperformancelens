@@ -16,6 +16,17 @@ pub fn median(values: &[f64]) -> f64 {
     }
     v[(n - 1) / 2].midpoint(v[n / 2])
 }
+/// Nearest-rank percentile: always an observed value. With few observations a high
+/// percentile is the maximum, which errs toward failing a budget.
+pub fn percentile(values: &[f64], p: f64) -> f64 {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    // The epsilon keeps 95% of 20 at rank 19 despite binary rounding.
+    let rank = (p / 100.0 * v.len() as f64 - 1e-9).ceil().max(1.0) as usize;
+    v.get(rank.min(v.len()).wrapping_sub(1))
+        .copied()
+        .unwrap_or(f64::NAN)
+}
 pub fn mean(values: &[f64]) -> f64 {
     if values.iter().any(|v| !v.is_finite()) {
         return f64::NAN;
@@ -99,4 +110,24 @@ pub fn paired_interval(a: &[f64], b: &[f64]) -> Option<(f64, [f64; 2])> {
     effects.sort_by(f64::total_cmp);
     let n = effects.len();
     Some((effect, [effects[n * 25 / 1000], effects[n * 975 / 1000]]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::percentile;
+    #[test]
+    fn percentiles_are_observed_values() {
+        let values: Vec<f64> = (1..=20).rev().map(f64::from).collect();
+        for (p, expected) in [
+            (0.1, 1.0),
+            (50.0, 10.0),
+            (95.0, 19.0),
+            (95.1, 20.0),
+            (100.0, 20.0),
+        ] {
+            assert_eq!(percentile(&values, p), expected, "p{p}");
+        }
+        assert_eq!(percentile(&values[..5], 95.0), 20.0);
+        assert!(percentile(&[], 95.0).is_nan());
+    }
 }

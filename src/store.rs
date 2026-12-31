@@ -420,8 +420,10 @@ fn run_metadata(r: &Run) -> Json {
         issues,
         status,
         analysis,
+        origin,
+        admission,
     } = r;
-    json!({"schema_version":schema_version,"generator_version":generator_version,"run_id":run_id,"created_unix_ms":created_unix_ms,"project":project,"scenario_id":scenario_id,"variant":variant,"mode":mode,"scenario":scenario,"contract_digest":contract_digest,"fixture_digest":fixture_digest,"source_before":source_before,"source_after":source_after,"environment":environment,"builds":builds,"raw_artifacts":raw_artifacts,"effective_env":effective_env,"command":command,"trials":[],"warmups":[],"issues":issues,"status":status,"analysis":analysis})
+    json!({"schema_version":schema_version,"generator_version":generator_version,"run_id":run_id,"created_unix_ms":created_unix_ms,"project":project,"scenario_id":scenario_id,"variant":variant,"mode":mode,"scenario":scenario,"contract_digest":contract_digest,"fixture_digest":fixture_digest,"source_before":source_before,"source_after":source_after,"environment":environment,"builds":builds,"raw_artifacts":raw_artifacts,"effective_env":effective_env,"command":command,"trials":[],"warmups":[],"issues":issues,"status":status,"analysis":analysis,"origin":origin,"admission":admission})
 }
 /// Trial fields outside the indexed columns and observation tables (exhaustive).
 fn trial_metadata(t: &Trial) -> Json {

@@ -1,8 +1,9 @@
 use crate::{
     artifacts::{
-        Analysis, BudgetStatus, BudgetVerdict, Comparison, ComparisonPoint, Finding, FindingKind,
-        LedgerRow, MechanismChange, MechanismVerdict, Metric, Mode, Run, RunStatus, Scaling,
-        ScalingPoint, ScalingStep, Severity, Trial, TrialStatus, ValidationStatus, Verdict,
+        Analysis, BudgetStatus, BudgetVerdict, Comparison, ComparisonPoint, Distribution, Finding,
+        FindingKind, LedgerRow, MechanismChange, MechanismVerdict, Metric, Mode, Run, RunStatus,
+        Scaling, ScalingPoint, ScalingStep, Severity, Trial, TrialStatus, ValidationStatus,
+        Verdict,
     },
     config::{Budget, Direction, Validation},
     statistics,
@@ -105,27 +106,71 @@ fn observed_metric<'a>(
     operation: Option<&str>,
     trigger: Option<&str>,
 ) -> Option<(f64, Provenance<'a>)> {
-    let mut values = t.metrics.iter().filter(|m| {
-        m.name == name
-            && unit.is_none_or(|u| m.unit == u)
-            && operation.is_none_or(|o| m.operation.as_deref() == Some(o))
-            && trigger.is_none_or(|v| m.trigger.as_deref() == Some(v))
-    });
-    let first = values.next()?;
-    if !first.value.is_finite() || first.value < 0.0 {
-        return None;
+    let matching = matching_metrics(t, name, unit, operation, trigger)?;
+    let first = matching[0];
+    let value = launch_value(matching.iter().map(|m| (*m, m.value)))?;
+    Some((value, (&first.unit, &first.scope, &first.collector)))
+}
+/// The metrics a name selects in one launch, when they share one meaning.
+fn matching_metrics<'a>(
+    t: &'a Trial,
+    name: &str,
+    unit: Option<&str>,
+    operation: Option<&str>,
+    trigger: Option<&str>,
+) -> Option<Vec<&'a Metric>> {
+    let matching: Vec<_> = t
+        .metrics
+        .iter()
+        .filter(|m| {
+            m.name == name
+                && unit.is_none_or(|u| m.unit == u)
+                && operation.is_none_or(|o| m.operation.as_deref() == Some(o))
+                && trigger.is_none_or(|v| m.trigger.as_deref() == Some(v))
+        })
+        .collect();
+    let first = matching.first()?;
+    matching
+        .iter()
+        .all(|m| {
+            m.unit == first.unit
+                && m.scope == first.scope
+                && m.collector == first.collector
+                && m.value.is_finite()
+                && m.value >= 0.0
+        })
+        .then_some(matching)
+}
+/// One launch's value: the sum of additive metrics, the median of observations.
+fn launch_value<'a>(metrics: impl Iterator<Item = (&'a Metric, f64)>) -> Option<f64> {
+    let mut observed = false;
+    let values: Vec<_> = metrics
+        .map(|(m, value)| {
+            observed |= m.is_observation();
+            value
+        })
+        .collect();
+    let value = if observed {
+        statistics::median(&values)
+    } else {
+        values.iter().sum()
+    };
+    value.is_finite().then_some(value)
+}
+/// What a budget judges in one launch: each observation, or the one additive total.
+fn budget_values(t: &Trial, b: &Budget) -> Option<Vec<f64>> {
+    let matching = matching_metrics(
+        t,
+        &b.metric,
+        Some(&b.unit),
+        b.operation.as_deref(),
+        b.trigger.as_deref(),
+    )?;
+    if !matching[0].is_observation() {
+        return Some(vec![budget_value(t, b)?]);
     }
-    let value = values.try_fold(first.value, |sum, m| {
-        (m.unit == first.unit
-            && m.scope == first.scope
-            && m.collector == first.collector
-            && m.value.is_finite()
-            && m.value >= 0.0)
-            .then_some(sum + m.value)
-    })?;
-    value
-        .is_finite()
-        .then_some((value, (&first.unit, &first.scope, &first.collector)))
+    let units = if b.per_work_unit { t.work_units } else { 1.0 };
+    Some(matching.iter().map(|m| m.value / units).collect())
 }
 fn budget_value(t: &Trial, b: &Budget) -> Option<f64> {
     let (v, _) = observed_metric(
@@ -143,15 +188,20 @@ fn budget_verdict(run: &Run, budget: &Budget, size: u64, ready: bool) -> BudgetV
     let values: Vec<_> = trials
         .iter()
         .filter(|t| completed(t))
-        .filter_map(|t| budget_value(t, budget))
+        .filter_map(|t| budget_values(t, budget))
         .collect();
     let launches: BTreeSet<_> = trials.iter().map(|t| t.launch).collect();
     let complete = ready
         && values.len() == run.scenario.launches
         && launches.len() == run.scenario.launches
         && trials.len() == values.len();
-    let max = values.iter().copied().reduce(f64::max);
-    let status = match (complete, max) {
+    let pooled: Vec<_> = values.concat();
+    let max = pooled.iter().copied().reduce(f64::max);
+    let percentile = budget
+        .percentile
+        .filter(|_| !pooled.is_empty())
+        .map(|p| statistics::percentile(&pooled, p));
+    let status = match (complete, percentile.or(max)) {
         (false, _) => BudgetStatus::Incomplete,
         (true, Some(v)) if v > budget.max => BudgetStatus::Excess,
         _ => BudgetStatus::WithinBudget,
@@ -160,8 +210,9 @@ fn budget_verdict(run: &Run, budget: &Budget, size: u64, ready: bool) -> BudgetV
         budget: budget.clone(),
         size,
         status,
-        observed_min: values.iter().copied().reduce(f64::min),
+        observed_min: pooled.iter().copied().reduce(f64::min),
         observed_max: max,
+        observed_percentile: percentile,
         observed_trials: values.len(),
         expected_trials: run.scenario.launches,
         reason: (!complete).then(|| {
@@ -191,7 +242,9 @@ fn budget_finding(run: &Run, v: &BudgetVerdict) -> Finding {
     let ids = run
         .trials
         .iter()
-        .filter(|t| t.size == v.size && budget_value(t, b).is_some_and(|x| x > b.max))
+        .filter(|t| {
+            t.size == v.size && budget_values(t, b).is_some_and(|v| v.iter().any(|x| *x > b.max))
+        })
         .map(|t| t.id.clone())
         .collect();
     finding(
@@ -199,7 +252,8 @@ fn budget_finding(run: &Run, v: &BudgetVerdict) -> Finding {
         Severity::Violation,
         b.operation.as_deref(),
         format!(
-            "{} at size {} exceeds declared max {} {}{}",
+            "{}{} at size {} exceeds declared max {} {}{}",
+            b.percentile.map_or_else(String::new, |p| format!("p{p} ")),
             b.metric,
             v.size,
             b.max,
@@ -287,11 +341,13 @@ fn reuse_findings(run: &Run) -> Vec<Finding> {
 fn ledger(run: &Run, ready: bool) -> Vec<LedgerRow> {
     let mut groups: BTreeMap<Identity<'_>, BTreeMap<usize, (f64, f64)>> = BTreeMap::new();
     for t in run.trials.iter().filter(|t| completed(t)) {
-        let mut totals: BTreeMap<Identity<'_>, f64> = BTreeMap::new();
+        let mut metrics: BTreeMap<Identity<'_>, Vec<&Metric>> = BTreeMap::new();
         for m in &t.metrics {
-            *totals.entry(metric_key(m, t.size)).or_default() += m.value;
+            metrics.entry(metric_key(m, t.size)).or_default().push(m);
         }
-        for (k, v) in totals {
+        for (k, v) in metrics {
+            // A nonfinite total still reaches the finiteness check below.
+            let v = launch_value(v.into_iter().map(|m| (m, m.value))).unwrap_or(f64::NAN);
             groups
                 .entry(k)
                 .or_default()
@@ -322,6 +378,50 @@ fn ledger(run: &Run, ready: bool) -> Vec<LedgerRow> {
                     observations: raw.len(),
                     complete: ready && raw.len() == run.scenario.launches,
                 })
+            },
+        )
+        .collect()
+}
+/// Percentiles of each metric over all measured launches: of every observation where a
+/// launch observes it repeatedly, and of the launch totals where it is additive.
+pub fn distributions(run: &Run) -> Vec<Distribution> {
+    let mut groups: BTreeMap<Identity<'_>, Vec<f64>> = BTreeMap::new();
+    for t in run.trials.iter().filter(|t| completed(t)) {
+        let mut additive: BTreeMap<Identity<'_>, f64> = BTreeMap::new();
+        for m in &t.metrics {
+            let key = metric_key(m, t.size);
+            if m.is_observation() {
+                groups.entry(key).or_default().push(m.value);
+            } else {
+                *additive.entry(key).or_default() += m.value;
+            }
+        }
+        for (key, total) in additive {
+            groups.entry(key).or_default().push(total);
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, values)| values.iter().all(|v| v.is_finite()))
+        .map(
+            |((metric, unit, scope, collector, operation, trigger, size), values)| {
+                let at = |p| statistics::percentile(&values, p);
+                Distribution {
+                    metric: metric.into(),
+                    unit: unit.into(),
+                    scope: scope.into(),
+                    collector: collector.into(),
+                    operation: operation.map(str::to_owned),
+                    trigger: trigger.map(str::to_owned),
+                    size,
+                    count: values.len(),
+                    min: values.iter().copied().fold(f64::INFINITY, f64::min),
+                    p50: at(50.0),
+                    p90: at(90.0),
+                    p95: at(95.0),
+                    p99: at(99.0),
+                    max: at(100.0),
+                }
             },
         )
         .collect()
@@ -416,6 +516,11 @@ pub fn analyze(run: &Run) -> Analysis {
         findings,
         scaling,
         ledger,
+        distributions: if run.scenario.resident.is_some() {
+            distributions(run)
+        } else {
+            vec![]
+        },
     }
 }
 pub fn gate(run: &Run) -> bool {

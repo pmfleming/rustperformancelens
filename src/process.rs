@@ -14,6 +14,7 @@ pub struct Outcome {
     pub status: TrialStatus,
     pub exit_code: Option<i32>,
     pub metrics: Vec<Metric>,
+    pub issues: Vec<String>,
 }
 pub fn execute(
     argv: &[String],
@@ -73,6 +74,7 @@ pub fn execute(
                 start.elapsed().as_secs_f64() * 1000.0,
                 "process_launch_to_reap",
             )],
+            issues: vec![],
         })
     }
 }
@@ -281,6 +283,7 @@ fn wait_unix(
         status,
         exit_code: code,
         metrics: resource_metrics(wall_ms, &usage),
+        issues: vec![],
     })
 }
 #[cfg(unix)]

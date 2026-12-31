@@ -4,7 +4,8 @@ fn main() {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             eprintln!("rplens: {error:#}");
-            std::process::exit(1);
+            let refused = error.is::<rust_performance_lens::machine::Refused>();
+            std::process::exit(if refused { 4 } else { 1 });
         }
     }
 }

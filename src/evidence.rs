@@ -188,6 +188,34 @@ pub fn command_text(program: &str, args: &[&str]) -> Option<String> {
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
 }
+/// The checkout's commit and whether its files differ from it, ignoring the lens's output.
+pub fn commit(config: &Config) -> (Option<String>, Option<bool>) {
+    let root = config.project_root.to_string_lossy();
+    let git = |args: &[&str]| {
+        // Never take the index lock: the checkout may be in use.
+        let mut all = vec!["--no-optional-locks", "-C", &root];
+        all.extend(args);
+        command_text("git", &all)
+    };
+    let Some(commit) = git(&["rev-parse", "--verify", "HEAD"]) else {
+        return (None, None);
+    };
+    let mut status = vec!["status", "--porcelain", "--", "."];
+    let output = config
+        .output_dir
+        .strip_prefix(&config.project_root)
+        .ok()
+        .map(|p| format!(":(exclude,literal){}", p.display()));
+    status.extend(output.as_deref());
+    (Some(commit), git(&status).map(|s| !s.is_empty()))
+}
+/// SHA-256 of the running lens, read once.
+pub fn lens_build() -> Option<String> {
+    static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILD
+        .get_or_init(|| hash_file(&std::env::current_exe().ok()?).ok())
+        .clone()
+}
 pub fn environment() -> Environment {
     Environment {
         os: std::env::consts::OS.into(),

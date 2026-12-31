@@ -1,4 +1,4 @@
-use crate::config::{Budget, Direction, Scenario};
+use crate::config::{Budget, Direction, Machine, Scenario};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -38,6 +38,10 @@ labels!(Mode {
     Native = "native",
     Probe = "probe",
     DiagnosticCpu = "diagnostic_cpu",
+    /// Launched and driven while it kept running.
+    Resident = "resident",
+    /// Already running; attached to, never signalled.
+    ResidentAttached = "resident_attached",
 });
 labels!(
     #[derive(Default)]
@@ -136,6 +140,40 @@ pub struct Run {
     pub issues: Vec<String>,
     pub status: RunStatus,
     pub analysis: Analysis,
+    /// What was measured and with which lens. Absent in archives of earlier lenses.
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    /// How the machine admitted the run. Absent when nothing guarded it.
+    #[serde(default)]
+    pub admission: Option<Admission>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub target: String,
+    pub panel: Option<String>,
+    pub commit: Option<String>,
+    /// `git` (the project's checkout) or `declared` (the operator said so).
+    pub commit_source: Option<String>,
+    /// Whether the checkout differed from the commit; unknown for a declared one.
+    pub dirty: Option<bool>,
+    /// SHA-256 of the lens executable; versions do not identify development builds.
+    pub lens_build: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admission {
+    pub lock_file: String,
+    /// A measurement above this one in the process tree held the lock.
+    pub lock_inherited: bool,
+    pub lock_waited_ms: u64,
+    pub quiet: bool,
+    pub quiet_waited_ms: u64,
+    /// Nonempty only when measuring on a busy machine was requested.
+    pub busy_reasons: Vec<String>,
+    pub readings_root: String,
+    pub readings: BTreeMap<String, f64>,
+    pub limits: Machine,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +243,11 @@ impl Metric {
             collector: "native_process".into(),
         }
     }
+    /// Repeated observations of one quantity, such as latencies or memory readings,
+    /// are never summed; other metrics of one name in a launch are additive.
+    pub fn is_observation(&self) -> bool {
+        self.collector.starts_with("resident_")
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -237,6 +280,27 @@ pub struct Analysis {
     pub findings: Vec<Finding>,
     pub scaling: Vec<Scaling>,
     pub ledger: Vec<LedgerRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub distributions: Vec<Distribution>,
+}
+/// All measured observations of one metric, pooled across launches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Distribution {
+    pub metric: String,
+    pub unit: String,
+    pub scope: String,
+    pub collector: String,
+    pub operation: Option<String>,
+    pub trigger: Option<String>,
+    pub size: u64,
+    pub count: usize,
+    pub min: f64,
+    pub p50: f64,
+    pub p90: f64,
+    pub p95: f64,
+    pub p99: f64,
+    pub max: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,6 +310,9 @@ pub struct BudgetVerdict {
     pub status: BudgetStatus,
     pub observed_min: Option<f64>,
     pub observed_max: Option<f64>,
+    /// The value a percentile budget was judged on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_percentile: Option<f64>,
     pub observed_trials: usize,
     pub expected_trials: usize,
     pub reason: Option<String>,

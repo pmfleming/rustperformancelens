@@ -1,4 +1,4 @@
-use crate::artifacts::{Comparison, Run, ScalingPoint};
+use crate::artifacts::{BudgetStatus, BudgetVerdict, Comparison, Run, ScalingPoint};
 use anyhow::Result;
 use std::{
     fmt::{Display, Write},
@@ -52,7 +52,63 @@ fn table(headers: &str, rows: impl IntoIterator<Item = String>) -> String {
     s.push_str("</tbody></table></div>");
     s
 }
+/// What a verdict judged: the largest observation, or the declared percentile.
+fn observed(v: &BudgetVerdict) -> String {
+    let range = format!("{} … {}", number(v.observed_min), number(v.observed_max));
+    match v.budget.percentile {
+        Some(p) => format!("p{p} {} ({range})", number(v.observed_percentile)),
+        None => range,
+    }
+}
+/// Where a run came from and how the machine admitted it.
+fn origin(run: &Run) -> String {
+    let known = |v: &Option<String>| escape(v.as_deref().unwrap_or("unknown"));
+    let mut s = String::new();
+    if let Some(o) = &run.origin {
+        let state = match o.dirty {
+            Some(true) => " (checkout had other changes)",
+            Some(false) => "",
+            None => " (checkout state unknown)",
+        };
+        let _ = write!(
+            s,
+            "<p>Target: <strong>{}</strong> · Panel: {} · Commit: {}{state}</p>",
+            escape(&o.target),
+            escape(o.panel.as_deref().unwrap_or("untagged")),
+            known(&o.commit)
+        );
+    }
+    match &run.admission {
+        None => s.push_str("<p>No machine lock or quiet wait guarded this run.</p>"),
+        Some(a) if a.quiet => {
+            let _ = write!(
+                s,
+                "<p>Admitted alone on a quiet machine after waiting {} ms.</p>",
+                a.lock_waited_ms + a.quiet_waited_ms
+            );
+        }
+        Some(a) => {
+            let _ = write!(
+                s,
+                "<p class=\"card warning\">Measured on a busy machine as requested: {}</p>",
+                escape(&a.busy_reasons.join(", "))
+            );
+        }
+    }
+    s
+}
 pub fn write_run(run: &Run, path: &Path) -> Result<()> {
+    let endpoint = run.scenario.resident.as_ref().map_or_else(
+        || run.scenario.endpoint.clone(),
+        |r| {
+            format!(
+                "ready, then {} iterations of {} steps, then idle for {} ms",
+                r.iterations,
+                r.steps.len(),
+                r.idle_window_ms
+            )
+        },
+    );
     let mut body = format!(
         "<p class=\"muted\">Reproducible performance investigation</p><h1>{} / {}</h1><p>Variant: <strong>{}</strong> · Execution/evidence: <strong>{}</strong> · Mode: {}</p><p>Endpoint: {} · Work unit: {} · Cache condition: {}</p>",
         escape(&run.project),
@@ -60,10 +116,11 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
         escape(&run.variant),
         run.status,
         run.mode,
-        escape(&run.scenario.endpoint),
+        escape(&endpoint),
         escape(&run.scenario.work_unit),
         escape(&run.scenario.cache_state)
     );
+    body.push_str(&origin(run));
     body.push_str("<div class=\"card\"><strong>Interpretation:</strong> native process timing includes any enabled semantic probe overhead. Process CPU, process-lifetime RSS, and I/O operation counts have different scopes. RSS can include the inherited pre-exec footprint; it does not isolate application allocations or a concurrent process-tree peak. Profile sample shares and coverage counts are separate diagnostics. A candidate is not a confirmed optimization.</div>");
     for issue in &run.issues {
         let _ = write!(body, "<p class=\"card warning\">{}</p>", escape(issue));
@@ -93,12 +150,36 @@ pub fn write_run(run: &Run, path: &Path) -> Result<()> {
                         ""
                     }
                 ),
-                &format!("{} … {}", number(v.observed_min), number(v.observed_max)),
+                &observed(v),
                 &format!("{}/{} trials", v.observed_trials, v.expected_trials),
                 &v.status,
             ])
         }),
     ));
+    if !run.analysis.distributions.is_empty() {
+        body.push_str("<h2>Observed distributions</h2><p class=\"muted\">Nearest-rank percentiles of every measured observation, pooled across launches. With few observations a high percentile is the maximum. Times end when the lens reads the target's signal. RSS counts shared pages once per process; PSS divides them.</p>");
+        body.push_str(&table(
+            "Metric|Unit / scope|Operation / trigger|Observations|min|p50|p90|p95|p99|max",
+            run.analysis.distributions.iter().map(|d| {
+                row([
+                    &d.metric,
+                    &format!("{} / {}", d.unit, d.scope),
+                    &format!(
+                        "{} / {}",
+                        d.operation.as_deref().unwrap_or("target"),
+                        d.trigger.as_deref().unwrap_or("all")
+                    ),
+                    &d.count,
+                    &rounded(Some(d.min)),
+                    &rounded(Some(d.p50)),
+                    &rounded(Some(d.p90)),
+                    &rounded(Some(d.p95)),
+                    &rounded(Some(d.p99)),
+                    &rounded(Some(d.max)),
+                ])
+            }),
+        ));
+    }
     body.push_str("<h2>Findings and next experiments</h2>");
     if run.analysis.findings.is_empty() {
         body.push_str("<p>No finding was established in this workload and available evidence. This is not a universal clean bill of performance.</p>");
@@ -346,4 +427,50 @@ pub fn write_profile(artifact: &serde_json::Value, path: &Path) -> Result<()> {
     );
     fs::write(path, page("CPU profile", &body))?;
     Ok(())
+}
+/// A few lines for the terminal after a run.
+pub fn summarize(run: &Run) -> String {
+    let mut out = String::new();
+    let name = |metric: &str, operation: &Option<String>, trigger: &Option<String>| {
+        [Some(metric), operation.as_deref(), trigger.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    for d in &run.analysis.distributions {
+        let _ = writeln!(
+            out,
+            "{}: p50 {:.3}, p95 {:.3}, max {:.3} {} ({} observations)",
+            name(&d.metric, &d.operation, &d.trigger),
+            d.p50,
+            d.p95,
+            d.max,
+            d.unit,
+            d.count
+        );
+    }
+    for v in &run.analysis.budgets {
+        let what = v
+            .budget
+            .percentile
+            .map_or_else(|| "max".into(), |p| format!("p{p}"));
+        let observed = v
+            .observed_percentile
+            .or(v.observed_max)
+            .map_or_else(|| "unknown".into(), |v| format!("{v:.3}"));
+        let _ = writeln!(
+            out,
+            "budget {} {what} {observed} of {} {}: {}",
+            name(&v.budget.metric, &v.budget.operation, &v.budget.trigger),
+            v.budget.max,
+            v.budget.unit,
+            match v.status {
+                BudgetStatus::WithinBudget => "pass",
+                BudgetStatus::Excess => "EXCEEDED",
+                BudgetStatus::Incomplete => "INCOMPLETE",
+            }
+        );
+    }
+    out
 }

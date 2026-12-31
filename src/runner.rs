@@ -2,12 +2,19 @@ pub use crate::process::resolve_executable;
 use crate::{
     analysis,
     artifacts::{
-        Analysis, Mode, ProfileStatus, Run, RunStatus, SCHEMA_VERSION, Trial, TrialStatus,
+        Analysis, Mode, Origin, ProfileStatus, Run, RunStatus, SCHEMA_VERSION, Trial, TrialStatus,
         ValidationStatus,
     },
-    config::{Config, Validation},
-    evidence, probe, process,
+    config::{Config, Scenario, Validation},
+    evidence,
+    machine::Gate,
+    probe, process,
     store::Store,
+};
+#[cfg(unix)]
+use crate::{
+    config::is_name,
+    resident::{self, Attachment},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -17,15 +24,52 @@ use std::{
     time::Duration,
 };
 
+/// What the operator says about a resident run.
+#[cfg(unix)]
+#[derive(Debug, Clone, Default)]
+pub struct ResidentRequest {
+    pub variant: Option<String>,
+    pub panel: Option<String>,
+    /// The commit the target was built from, when the checkout does not tell.
+    pub commit: Option<String>,
+    /// Measure this running process instead of launching the scenario's command.
+    pub attach: Option<Attachment>,
+}
+
 struct Session<'a> {
     pub dir: PathBuf,
     pub run: Run,
     config: &'a Config,
     store: Store,
+    /// Where the measured executable is read; not its archived path when attached.
+    executable: PathBuf,
+    #[cfg(unix)]
+    attached: Option<Attachment>,
+}
+/// The program of a process that is already running.
+struct Running {
+    path: PathBuf,
+    /// Where to read the executable; the file at `path` may have been replaced.
+    image: PathBuf,
 }
 fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: Mode) -> Result<Session<'a>> {
     let scenario = config.scenario(id)?;
+    ensure!(
+        scenario.resident.is_none(),
+        "{id} does not exit; measure it with `rplens resident {id}`"
+    );
+    prepare_scenario(config, id, scenario, variant, mode, None)
+}
+fn prepare_scenario<'a>(
+    config: &'a Config,
+    id: &str,
+    scenario: &Scenario,
+    variant: &str,
+    mode: Mode,
+    running: Option<Running>,
+) -> Result<Session<'a>> {
     scenario.validate(id)?;
+    let (commit, dirty) = evidence::commit(config);
     let variant_config = scenario.variant(variant)?;
     fs::create_dir_all(&config.output_dir)?;
     let prefix = format!(
@@ -45,34 +89,47 @@ fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: Mode) -> Resul
     let mut env = scenario.env.clone();
     env.extend(variant_config.env);
     let mut builds = BTreeMap::new();
-    let mut command = if let Some(command) = variant_config.command {
-        command
-    } else if let Some(target) = &scenario.cargo {
-        vec![
-            process::build(config, target, &dir, &env)?
-                .display()
-                .to_string(),
-        ]
+    let (mut command, executable) = if let Some(running) = running {
+        (vec![running.path.to_string_lossy().into()], running.image)
     } else {
-        scenario.command.clone()
+        if let Some(target) = &scenario.cargo {
+            builds.insert("cargo_build_settings".into(), evidence::json_hash(target)?);
+        }
+        let mut command = if let Some(command) = variant_config.command {
+            command
+        } else if let Some(target) = &scenario.cargo {
+            vec![
+                process::build(config, target, &dir, &env)?
+                    .display()
+                    .to_string(),
+            ]
+        } else {
+            scenario.command.clone()
+        };
+        command.extend(variant_config.args.unwrap_or_else(|| scenario.args.clone()));
+        // `{variant}` is fixed for the whole run, so it can select the executable itself.
+        let program = command[0].replace("{variant}", variant);
+        let executable = resolve_executable(&program, &config.project_root, env.get("PATH"))?;
+        command[0] = executable.to_string_lossy().into();
+        (command, executable)
     };
-    command.extend(variant_config.args.unwrap_or_else(|| scenario.args.clone()));
-    // `{variant}` is fixed for the whole run, so it can select the executable itself.
-    let program = command[0].replace("{variant}", variant);
-    let executable = resolve_executable(&program, &config.project_root, env.get("PATH"))?;
     builds.insert(
         "native_executable_sha256".into(),
         evidence::hash_file(&executable)?,
     );
     // Keep archives free of the checkout location when the executable lives inside it.
-    command[0] = executable
+    let path = PathBuf::from(&command[0]);
+    command[0] = path
         .strip_prefix(&config.project_root)
-        .unwrap_or(&executable)
+        .unwrap_or(&path)
         .to_string_lossy()
         .into();
-    if let Some(target) = &scenario.cargo {
-        builds.insert("cargo_build_settings".into(), evidence::json_hash(target)?);
-    }
+    let target = scenario
+        .resident
+        .as_ref()
+        .and_then(|r| r.target.clone())
+        .or_else(|| Some(path.file_name()?.to_string_lossy().into_owned()))
+        .context("the executable has no file name")?;
     let run = Run {
         schema_version: SCHEMA_VERSION,
         generator_version: env!("CARGO_PKG_VERSION").into(),
@@ -101,6 +158,15 @@ fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: Mode) -> Resul
         issues: vec![],
         status: RunStatus::Running,
         analysis: Analysis::default(),
+        origin: Some(Origin {
+            target,
+            panel: None,
+            commit_source: commit.is_some().then(|| "git".into()),
+            commit,
+            dirty,
+            lens_build: evidence::lens_build(),
+        }),
+        admission: None,
     };
     let mut store = Store::create(&dir)?;
     store.checkpoint(&run)?;
@@ -109,12 +175,36 @@ fn prepare<'a>(config: &'a Config, id: &str, variant: &str, mode: Mode) -> Resul
         run,
         config,
         store,
+        executable,
+        #[cfg(unix)]
+        attached: None,
     })
 }
-impl Session<'_> {
-    fn executable(&self) -> PathBuf {
-        self.config.project_root.join(&self.run.command[0])
+/// Wait for a quiet machine. A refusal archives the runs it leaves unmeasured.
+fn admit<'a, const N: usize>(
+    mut sessions: [Session<'a>; N],
+    gate: Option<&mut Gate>,
+) -> Result<[Session<'a>; N]> {
+    let Some(gate) = gate else {
+        return Ok(sessions);
+    };
+    match gate.admit() {
+        Ok(admission) => {
+            for s in &mut sessions {
+                s.run.admission = Some(admission.clone());
+            }
+            Ok(sessions)
+        }
+        Err(e) => {
+            for mut s in sessions {
+                s.run.issues.push(format!("{e:#}"));
+                s.finish()?;
+            }
+            Err(e)
+        }
     }
+}
+impl Session<'_> {
     /// The recorded command for `size`, with the executable as archived.
     fn recorded_command(&self, size: u64) -> Vec<String> {
         self.run
@@ -129,7 +219,7 @@ impl Session<'_> {
     /// The command to execute, with an absolute executable path.
     fn command(&self, size: u64) -> Vec<String> {
         let mut args = self.recorded_command(size);
-        args[0] = self.executable().to_string_lossy().into();
+        args[0] = self.executable.to_string_lossy().into();
         args
     }
     fn relative(&self, path: &Path) -> String {
@@ -142,6 +232,8 @@ impl Session<'_> {
         let mut env = self.run.effective_env.clone();
         env.insert("RPLENS_SIZE".into(), size.to_string());
         env.insert("RPLENS_VARIANT".into(), self.run.variant.clone());
+        // A resident target never finishes a probe stream, so it would always be incomplete.
+        let probes = probes && self.run.scenario.resident.is_none();
         env.insert("RPLENS_PROBE_ENABLED".into(), u8::from(probes).to_string());
         env
     }
@@ -154,18 +246,10 @@ impl Session<'_> {
         fs::create_dir(&probes)?;
         let stdout = trial_dir.join("stdout");
         let stderr = trial_dir.join("stderr");
-        let args = self.command(size);
         let mut env = self.environment(size, self.run.scenario.collect_probes);
         env.insert("RPLENS_PROBE_DIR".into(), probes.to_string_lossy().into());
         let before = evidence::controls();
-        let outcome = process::execute(
-            &args,
-            &self.config.project_root,
-            &env,
-            &stdout,
-            &stderr,
-            Duration::from_millis(self.run.scenario.timeout_ms),
-        );
+        let outcome = self.execute(size, &env, &trial_dir, &stdout, &stderr);
         let mut t = Trial {
             id,
             launch,
@@ -194,11 +278,50 @@ impl Session<'_> {
         self.store.checkpoint(&self.run)?;
         Ok(())
     }
+    fn execute(
+        &self,
+        size: u64,
+        env: &BTreeMap<String, String>,
+        #[cfg_attr(not(unix), expect(unused_variables))] trial_dir: &Path,
+        stdout: &Path,
+        stderr: &Path,
+    ) -> Result<process::Outcome> {
+        let timeout = Duration::from_millis(self.run.scenario.timeout_ms);
+        #[cfg(unix)]
+        if let Some(plan) = &self.run.scenario.resident {
+            let log = trial_dir.join("session.jsonl");
+            if let Some(to) = &self.attached {
+                // The process owns its output; these stay empty.
+                fs::File::create(stdout)?;
+                fs::File::create(stderr)?;
+                return resident::attach(plan, to, &log, timeout);
+            }
+            return resident::launch(
+                plan,
+                &self.command(size),
+                &self.config.project_root,
+                env,
+                stdout,
+                stderr,
+                &log,
+                timeout,
+            );
+        }
+        process::execute(
+            &self.command(size),
+            &self.config.project_root,
+            env,
+            stdout,
+            stderr,
+            timeout,
+        )
+    }
     fn observe_trial(&self, t: &mut Trial, out: process::Outcome, probes: &Path) -> Result<()> {
         let run = &self.run;
         t.status = out.status;
         t.exit_code = out.exit_code;
         t.metrics = out.metrics;
+        t.issues = out.issues;
         let has_probes = fs::read_dir(probes)?.next().is_some();
         let required = run.scenario.require_probes
             || run.scenario.validation == Validation::Probe
@@ -259,7 +382,7 @@ impl Session<'_> {
                 .issues
                 .push("fixture fingerprint changed during measurement".into());
         }
-        if evidence::hash_file(&self.executable()).ok().as_ref()
+        if evidence::hash_file(&self.executable).ok().as_ref()
             != self.run.builds.get("native_executable_sha256")
         {
             self.run
@@ -293,8 +416,18 @@ impl Session<'_> {
         Ok(self.dir)
     }
 }
+/// Measure without a machine lock or quiet wait; the archive records no admission.
 pub fn measure(config: &Config, id: &str, variant: &str, mode: Mode) -> Result<PathBuf> {
-    let mut s = prepare(config, id, variant, mode)?;
+    measure_gated(config, id, variant, mode, None)
+}
+pub fn measure_gated(
+    config: &Config,
+    id: &str,
+    variant: &str,
+    mode: Mode,
+    gate: Option<&mut Gate>,
+) -> Result<PathBuf> {
+    let [mut s] = admit([prepare(config, id, variant, mode)?], gate)?;
     'sizes: for size in s.run.scenario.sizes.clone() {
         for launch in 0..s.run.scenario.warmups {
             if process::interrupted() {
@@ -311,6 +444,107 @@ pub fn measure(config: &Config, id: &str, variant: &str, mode: Mode) -> Result<P
     }
     s.finish()
 }
+/// Launch or attach to a resident target and measure it while it runs. The gate is
+/// asked again before every launch, since a session can last minutes.
+#[cfg(unix)]
+pub fn resident(
+    config: &Config,
+    id: &str,
+    request: &ResidentRequest,
+    mut gate: Option<&mut Gate>,
+) -> Result<PathBuf> {
+    let variant = request.variant.as_deref().unwrap_or("default");
+    let mut scenario = config.scenario(id)?.clone();
+    let plan = scenario.resident.clone().with_context(|| {
+        format!("{id} declares no [scenarios.{id}.resident] table; use `rplens measure`")
+    })?;
+    if let Some(panel) = &request.panel {
+        ensure!(is_name(panel), "invalid panel tag {panel:?}");
+    }
+    if let Some(commit) = &request.commit {
+        ensure!(is_name(commit), "invalid commit {commit:?}");
+    }
+    if scenario.budgets.is_empty() {
+        eprintln!("rplens: {id} declares no budgets; the starting budgets apply");
+        scenario.budgets = plan.starting_budgets();
+    }
+    let mut mode = Mode::Resident;
+    let mut running = None;
+    if let Some(to) = &request.attach {
+        ensure!(
+            to.socket.is_some() || plan.steps.is_empty(),
+            "{id} has steps; name the running target's driver socket with --socket"
+        );
+        to.process.verify()?;
+        mode = Mode::ResidentAttached;
+        scenario.launches = 1;
+        scenario.warmups = 0;
+        let declared = scenario.budgets.len();
+        scenario.budgets.retain(|b| b.metric != "cold_start_ms");
+        if scenario.budgets.len() < declared {
+            eprintln!("rplens: a running target has no cold start; its budget is not checked");
+        }
+        // The file may have been replaced since the process started; this link has not.
+        running = Some(Running {
+            path: to.process.executable.clone(),
+            image: format!("/proc/{}/exe", to.process.pid).into(),
+        });
+    } else {
+        ensure!(
+            !scenario.command.is_empty()
+                || scenario.cargo.is_some()
+                || scenario.variant(variant)?.command.is_some(),
+            "{id} declares no command to launch; attach to a running target"
+        );
+    }
+    let mut s = prepare_scenario(config, id, &scenario, variant, mode, running)?;
+    s.attached = request.attach.clone();
+    if let Some(origin) = &mut s.run.origin {
+        origin.panel = request.panel.clone();
+        if let Some(commit) = &request.commit {
+            origin.commit = Some(commit.clone());
+            origin.commit_source = Some("declared".into());
+            origin.dirty = None;
+        }
+    }
+    let [mut s] = admit([s], gate.as_deref_mut())?;
+    let size = s.run.scenario.sizes[0];
+    let (warmups, launches) = (s.run.scenario.warmups, s.run.scenario.launches);
+    for n in 0..warmups + launches {
+        if process::interrupted() {
+            break;
+        }
+        if n > 0
+            && let Some(gate) = gate.as_deref_mut()
+        {
+            match gate.admit() {
+                Ok(admission) => note_admission(&mut s.run, admission),
+                Err(e) => {
+                    s.run.issues.push(format!("{e:#}"));
+                    break;
+                }
+            }
+        }
+        let warmup = n < warmups;
+        s.launch(size, if warmup { n } else { n - warmups }, warmup)?;
+    }
+    s.finish()
+}
+/// Keep the first admission's readings, but never call a run quiet that was not
+/// quiet throughout.
+#[cfg(unix)]
+fn note_admission(run: &mut Run, later: crate::artifacts::Admission) {
+    if let Some(first) = &mut run.admission {
+        first.quiet &= later.quiet;
+        first.quiet_waited_ms = later.quiet_waited_ms;
+        for reason in later.busy_reasons {
+            if !first.busy_reasons.contains(&reason) {
+                first.busy_reasons.push(reason);
+            }
+        }
+    }
+}
+/// Compare two variants without a machine lock or quiet wait.
 pub fn experiment(
     config: &Config,
     id: &str,
@@ -318,13 +552,26 @@ pub fn experiment(
     candidate: &str,
     seed: u64,
 ) -> Result<(PathBuf, PathBuf, crate::artifacts::Comparison)> {
+    experiment_gated(config, id, baseline, candidate, seed, None)
+}
+pub fn experiment_gated(
+    config: &Config,
+    id: &str,
+    baseline: &str,
+    candidate: &str,
+    seed: u64,
+    gate: Option<&mut Gate>,
+) -> Result<(PathBuf, PathBuf, crate::artifacts::Comparison)> {
     ensure!(baseline != candidate, "experiment variants must differ");
     ensure!(
         !config.scenario(id)?.hypothesis.trim().is_empty(),
         "declare a scenario hypothesis before running a confirmation experiment"
     );
-    let mut a = prepare(config, id, baseline, Mode::Native)?;
-    let mut b = prepare(config, id, candidate, Mode::Native)?;
+    let sessions = [
+        prepare(config, id, baseline, Mode::Native)?,
+        prepare(config, id, candidate, Mode::Native)?,
+    ];
+    let [mut a, mut b] = admit(sessions, gate)?;
     let mut random = crate::statistics::Random::new(seed);
     'sizes: for size in a.run.scenario.sizes.clone() {
         for i in 0..a.run.scenario.warmups {
